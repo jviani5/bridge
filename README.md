@@ -1,6 +1,6 @@
 # Bridge
 
-Bridge is a local-first macOS workspace for long-running projects with Claude Code and Codex. It remembers what changed, what you already tried, and the evidence behind a decision. Ask a question about the project, follow the citation to the original work, and carry the relevant context into your next prompt.
+Bridge is a local-first macOS workspace for long-running projects with Claude Code, Codex, Gemini CLI, and Cursor’s CLI. It remembers what changed, what you already tried, and the evidence behind a decision. Ask a question about the project, follow the citation to the original work, and carry the relevant context into your next prompt.
 
 > **Tried Bridge?** [Share feedback, report a bug, or suggest a feature →](https://github.com/jviani5/bridge/issues/new?template=feedback.yml)
 
@@ -32,7 +32,7 @@ npm run app
 open src-tauri/target/release/bundle/macos/Bridge.app
 ```
 
-The default macOS build is signed for local use and may ask for access to the folders you choose. Install and sign in to Claude Code or Codex separately. Bridge uses those CLIs for **Prompt AI**. For local search ranking, summaries, and routing, install Ollama and start it, then use Bridge’s local AI setup or pull the default models:
+The default macOS build is signed for local use and may ask for access to the folders you choose. Install and sign in to the CLI you want to use separately. For Gemini, install [Gemini CLI](https://geminicli.com/docs/get-started/installation/), open `gemini` in Terminal to sign in, and select **Gemini · Auto** in Bridge. Gemini runs with its sandbox and auto-edit mode. Shell operations that need approval may be unavailable in a non-interactive run. Bridge uses those CLIs for **Prompt AI**. For local search ranking, summaries, and routing, install Ollama and start it, then use Bridge’s local AI setup or pull the default models:
 
 ```sh
 ollama pull qwen3:4b

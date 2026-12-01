@@ -37,7 +37,7 @@ struct Exit {
     message: String,
 }
 
-const AGENTS: [(&str, &str, &str); 3] = [("claude", "Claude Code", "claude"), ("codex", "Codex", "codex"), ("cursor", "Cursor", "cursor-agent")];
+const AGENTS: [(&str, &str, &str); 4] = [("claude", "Claude Code", "claude"), ("codex", "Codex", "codex"), ("cursor", "Cursor", "cursor-agent"), ("gemini", "Gemini CLI", "gemini")];
 
 /// GUI apps on macOS do not inherit the login shell PATH, so search common install folders too.
 fn search_path() -> Vec<PathBuf> {
@@ -359,8 +359,8 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
     let mut c = Command::new(binary);
     // Claude takes an alias (opus, sonnet…) or a full model id from its catalog; anything else is ignored.
     let model_name = |m: &&str| !m.is_empty() && m.len() <= 64 && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) && !m.starts_with('-');
-    if let ("claude", Some(m)) = (agent, model.filter(model_name)) {
-        c.args(["--model", m]);
+    if matches!(agent, "claude" | "gemini") {
+        if let Some(m) = model.filter(model_name) { c.args(["--model", m]); }
     }
     match agent {
         "claude" => {
@@ -387,6 +387,9 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
         "cursor" => {
             c.args(["-p", "--output-format", "stream-json", prompt]);
         }
+        "gemini" => {
+            c.args(["--output-format", "stream-json", "--approval-mode", "auto_edit", "--sandbox", "--prompt", prompt]);
+        }
         _ => {
             c.args(["exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"]);
             if let Some(model) = model {
@@ -404,7 +407,7 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
     // environment and point cloud tools at an empty config. The agents' own sign-in is kept.
     for (key, _) in std::env::vars() {
         let upper = key.to_uppercase();
-        let own = ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "CURSOR_"].iter().any(|p| upper.starts_with(p));
+        let own = ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "CURSOR_"].iter().any(|p| upper.starts_with(p)) || (agent == "gemini" && upper == "GEMINI_API_KEY");
         let secret = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "CREDENTIAL", "WEBULL", "SCHWAB", "IBKR", "BROKER"].iter().any(|w| upper.contains(w))
             || upper.starts_with("AWS_") || upper.starts_with("GOOGLE_") || upper.starts_with("GCLOUD") || upper.starts_with("CLOUDSDK_");
         if secret && !own {
@@ -446,7 +449,7 @@ const TOOLS: &[Tool] = &[
         get_agent: "Install the Codex CLI: npm install -g @openai/codex" },
     Tool { id: "cursor", name: "Cursor", runnable: true, binaries: &["cursor-agent"], apps: &["Cursor.app"], extensions: &[],
         get_agent: "The Cursor app is installed, but its command-line agent isn't. Install it in Terminal: curl https://cursor.com/install -fsS | bash" },
-    Tool { id: "gemini", name: "Gemini CLI", runnable: false, binaries: &["gemini"], apps: &[], extensions: &["google.geminicodeassist"], get_agent: "" },
+    Tool { id: "gemini", name: "Gemini CLI", runnable: true, binaries: &["gemini"], apps: &[], extensions: &["google.geminicodeassist"], get_agent: "Install Gemini CLI and sign in by running gemini in Terminal." },
     Tool { id: "copilot", name: "GitHub Copilot", runnable: false, binaries: &["copilot"], apps: &[], extensions: &["github.copilot"], get_agent: "" },
     Tool { id: "opencode", name: "opencode", runnable: false, binaries: &["opencode"], apps: &[], extensions: &[], get_agent: "" },
     Tool { id: "aider", name: "Aider", runnable: false, binaries: &["aider"], apps: &[], extensions: &[], get_agent: "" },

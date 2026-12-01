@@ -26,11 +26,12 @@ export function targetsFor(agents: AgentInfo[], models?: AiModels): Target[] {
   return [
     ...(has('claude') ? claude : []),
     ...(has('codex') ? codex : []),
+    ...(has('gemini') ? [{ key: 'gemini', label: 'Auto', agent: 'gemini' }] : []),
     ...(has('cursor') ? [{ key: 'cursor', label: 'Cursor', agent: 'cursor' }] : []),
   ]
 }
 const short = (label: string) => label.replace(/^(?:Claude |GPT-)/, '')
-const families: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor' }
+const families: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini' }
 
 /** Who answers: one button showing the current model, opening a menu grouped by AI. */
 function ModelMenu({ options, target, choose }: { options: Target[]; target?: Target; choose: (target: Target) => void }) {

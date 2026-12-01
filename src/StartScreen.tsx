@@ -13,7 +13,7 @@ interface AgentRow { id: string; platform: string; on: boolean; installed: boole
 export interface FoundTool { id: string; name: string; state: 'ready' | 'needs-agent' | 'detected'; found: string[]; hint: string }
 // Claude and Codex are the two to start with. Other tools, like Cursor, appear once ThoughtWeb finds them on this Mac.
 const starters = ['claude', 'codex']
-const platforms: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor' }
+const platforms: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini CLI' }
 const agentRows: AgentRow[] = starters.map(id => ({ id, platform: platforms[id], on: id === 'claude', installed: null }))
 
 

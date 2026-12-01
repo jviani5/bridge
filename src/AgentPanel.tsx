@@ -14,7 +14,7 @@ export interface CompletionNotice {
   title: string
   agent: string
 }
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor' }
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini' }
 const noticeKey = 'thoughtweb.agent-completions.v1'
 let notices: CompletionNotice[] = []
 try { notices = JSON.parse(localStorage.getItem(noticeKey) ?? 'null') ?? [] } catch { /* Start with an empty inbox. */ }
@@ -77,7 +77,7 @@ export const listAgents = () => invoke<AgentInfo[]>('agent_list')
 export const scanTools = () => invoke<{ id: string; name: string; state: 'ready' | 'needs-agent' | 'detected'; found: string[]; hint: string }[]>('agent_scan')
 /** Which agent a proposal belongs to, judged by its title. */
 export function agentFor(node: KnowledgeNode) {
-  return /codex/i.test(node.title) ? 'codex' : /cursor/i.test(node.title) ? 'cursor' : /claude/i.test(node.title) ? 'claude' : null
+  return /codex/i.test(node.title) ? 'codex' : /cursor/i.test(node.title) ? 'cursor' : /gemini/i.test(node.title) ? 'gemini' : /claude/i.test(node.title) ? 'claude' : null
 }
 
 /** Claude Code model alias implied by a label such as "Morgan · Claude Opus 5.5". */
@@ -143,6 +143,9 @@ type ReplyUpdate = { kind: 'start' | 'delta' | 'snapshot' | 'result'; text: stri
 export function replyUpdate(line: string, readableLine: string): ReplyUpdate | undefined {
   try {
     const event = JSON.parse(line)
+    if (event.type === 'message' && event.role === 'assistant' && typeof event.content === 'string') {
+      return { kind: event.delta === true ? 'delta' : 'snapshot', text: event.content, id: 'gemini:reply' }
+    }
     if (event.type === 'stream_event') {
       const part = event.event
       if (part?.type === 'content_block_start' && part.content_block?.type === 'text') {
@@ -201,6 +204,8 @@ export function readable(line: string, stream: string): string {
     return event.message.content.map((part: any) =>
       part.type === 'text' ? part.text : part.type === 'tool_use' ? `→ ${part.name} ${summarize(part.input)}` : '').filter(Boolean).join('\n')
   }
+  if (event.type === 'tool_use' && typeof event.tool_name === 'string') return `→ ${event.tool_name} ${summarize(event.parameters)}`
+  if (event.type === 'result' && event.status === 'error') return `! ${event.error?.message ?? 'Gemini run failed'}`
   if (event.type === 'result') return `✓ ${event.result ?? event.subtype ?? 'done'}`
   const item = event.item ?? event.msg
   if (item?.type === 'agent_message') return item.text ?? item.message ?? ''
