@@ -397,12 +397,12 @@ mod tests {
         let s = super::summary("You: Add one full rest day each week.\nAI: Added a weekly rest day. METRIC Rest days=2;days;higher").unwrap();
         assert!(s.split_whitespace().count() <= 30, "{s}");
         eprintln!("summary: {s}");
-        let a = super::answer("did we try a volume filter?", &[("Volume rule dropped".into(), "Nov 25".into(), "Dropped the volume rule: 80 trades, $0.17 per trade, win rate fell.".into())]).unwrap();
+        let a = super::answer("did we try caching the calendar import?", &[("Calendar cache dropped".into(), "Nov 25".into(), "Dropped the cache because it showed stale dates after imports.".into())]).unwrap();
         assert!(a.contains("[1]"), "{a}");
         let n = super::version_name("Study Planner", "Planner v3", "One full rest day a week and a 1-hour review the day before each exam.").unwrap();
         assert!(!n.to_lowercase().contains("v3"), "{n}");
         assert!(!super::affects_project("push it to gcloud and restart the streamer", "Deployed revision 42; the streamer restarted.", false).unwrap());
-        assert!(super::affects_project("Backtest the side rule on Sep-Nov", "39 trades, $0.44/trade vs v2.2 $0.37.", false).unwrap());
+        assert!(super::affects_project("Benchmark the calendar import", "Import took 44 ms versus 37 ms on the earlier version.", false).unwrap());
         let srcs: Vec<(String, String, String)> = [
             ("Version: Weekly rest day", "Nov 28", "Current. One full rest day each week; schedule keeps 2 rest days."),
             ("Evidence: Exam review session", "Nov 27", "Kept. A 1-hour review the day before every exam. Grades check later."),
@@ -412,7 +412,7 @@ mod tests {
         ].iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
         let m = super::project_map("Study Planner", &srcs).unwrap();
         let qs = super::open_questions("Study Planner", "A planner that schedules study blocks before exams. Still open: whether the 1-hour review before each exam helps grades.", &["Study hours cap".into(), "Calendar import".into()],
-            &[], &srcs).unwrap();
+            &[], &[], &srcs).unwrap();
         eprintln!("{qs:#?}");
         assert!(qs.iter().any(|q| q.status == "open") && qs.iter().filter(|q| q.status == "open").count() <= 4);
         eprintln!("{m:#?}");
