@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.toolchain/
+src-tauri/target/
+src-tauri/gen/
+data/
+.DS_Store
+
+/ThoughtWeb Workspaces/
+
+.env
+.env.*
+!.env.example
+memory/
+*.app/
+*.dmg

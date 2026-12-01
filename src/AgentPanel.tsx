@@ -1,0 +1,344 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { Bot, Check, Play, Square, TriangleAlert } from 'lucide-react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import type { Graph, KnowledgeNode } from './model'
+import { RunEstimate, kindOf, recordDuration, stepLabel, type Kind } from './RunEstimate'
+
+export interface AgentInfo { id: string; name: string; path: string | null }
+export interface CompletionNotice {
+  id: string
+  workspace: string
+  node: string | null
+  scope?: string
+  title: string
+  agent: string
+}
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor' }
+const noticeKey = 'thoughtweb.agent-completions.v1'
+let notices: CompletionNotice[] = []
+try { notices = JSON.parse(localStorage.getItem(noticeKey) ?? 'null') ?? [] } catch { /* Start with an empty inbox. */ }
+export const completionNotices = () => notices
+function saveNotices(next: CompletionNotice[]) {
+  notices = next
+  try { localStorage.setItem(noticeKey, JSON.stringify(next)) } catch { /* Keep notices visible for this session. */ }
+  version++
+  listeners.forEach(listener => listener())
+}
+export function dismissCompletion(id: string) {
+  saveNotices(notices.filter(notice => notice.id !== id))
+}
+interface Run { sessionOnly?: boolean; kind?: Kind; startedAt?: number; finishedAt?: number; id: string; node: string; agent: string; lines: string[]; running: boolean; status: string; reply: string; replyBlock?: { id: string; start: number }; succeeded?: boolean; commit?: string; storageKey?: string; destination?: CompletionNotice; worktree?: string }
+
+// Runs outlive the inspector, so keep them in a module-level store keyed by node.
+const runs = new Map<string, Run>()
+const listeners = new Set<() => void>()
+let version = 0
+function update(nodeKey: string, change: (run: Run) => Run) {
+  const run = runs.get(nodeKey)
+  if (!run) return
+  const next = change(run)
+  runs.set(nodeKey, next)
+  if (next.storageKey && (next.reply !== run.reply || next.status !== run.status || next.running !== run.running)) saveReply(next)
+  version++
+  listeners.forEach(listener => listener())
+}
+const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
+/** Re-renders the caller whenever any run changes. */
+export const useRuns = () => useSyncExternalStore(subscribe, () => version)
+function saveReply(run: Run) {
+  if (!run.storageKey || run.sessionOnly) return
+  const { id, node, agent, running, status, reply, succeeded, commit, startedAt, finishedAt, kind } = run
+  const steps = run.lines.filter(line => line.startsWith('→')).length
+  try {
+    localStorage.setItem(run.storageKey, JSON.stringify({ id, node, agent, running, status, reply, succeeded, commit, startedAt, finishedAt, kind, steps }))
+  } catch (error) {
+    console.error('Could not save the local conversation reply.', error)
+  }
+}
+
+/** Reopen saved replies without treating the previous app process as a live run. */
+export function agentRun(workspace: string, node: string, storageKey?: string): Run | undefined {
+  const live = runs.get(`${workspace}/${node}`)
+  if (live && (!storageKey || live.storageKey === storageKey)) return live
+  if (!storageKey) return undefined
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey) ?? 'null') as Run | null
+    if (saved?.node !== node) return undefined
+    return { ...saved, lines: [], running: false, status: saved.running ? 'Interrupted when Bridge closed.' : saved.status }
+  } catch { return undefined }
+}
+/** Node IDs in a workspace that have an agent working right now. */
+export function runningNodes(workspace: string) {
+  return new Set([...runs.entries()].filter(([key, run]) => run.running && key.startsWith(`${workspace}/`)).map(([, run]) => run.node))
+}
+export const listAgents = () => invoke<AgentInfo[]>('agent_list')
+/** Every AI coding tool on this Mac, with what's missing for the ones ThoughtWeb can run. */
+export const scanTools = () => invoke<{ id: string; name: string; state: 'ready' | 'needs-agent' | 'detected'; found: string[]; hint: string }[]>('agent_scan')
+/** Which agent a proposal belongs to, judged by its title. */
+export function agentFor(node: KnowledgeNode) {
+  return /codex/i.test(node.title) ? 'codex' : /cursor/i.test(node.title) ? 'cursor' : /claude/i.test(node.title) ? 'claude' : null
+}
+
+/** Claude Code model alias implied by a label such as "Morgan · Claude Opus 5.5". */
+export function modelFor(node: KnowledgeNode) {
+  return agentFor(node) === 'claude' ? (/opus/i.test(node.title) ? 'opus' : /sonnet/i.test(node.title) ? 'sonnet' : /haiku/i.test(node.title) ? 'haiku' : null) : null
+}
+
+export interface RunRequest { workspace: string; node: KnowledgeNode; agent: string; project: string; branch: string; instruction: string; model?: string; historyIndex?: string; base?: string; context?: string; draft?: boolean; sessionOnly?: boolean; storageKey?: string; destination?: Pick<CompletionNotice, 'node' | 'title' | 'agent' | 'scope'> }
+/** Starts an agent run and tracks it so any view of the node can show its progress. */
+export async function startRun({ workspace, node, agent, project, branch, instruction, model, historyIndex, base, context, draft, sessionOnly, storageKey, destination }: RunRequest) {
+  await wire()
+  const key = `${workspace}/${node.id}`
+  if (runs.get(key)?.running) throw new Error('Wait for the current response to finish.')
+  const id = crypto.randomUUID()
+  const run: Run = {
+    id, node: node.id, agent, lines: [], reply: '', running: true, status: 'Starting…', startedAt: Date.now(), storageKey, sessionOnly,
+    // The user's own words decide whether this is a quick answer or a change, for the time estimate.
+    kind: kindOf(/Latest user message:\n([\s\S]*?)(?:\n\n|$)/.exec(instruction)?.[1] ?? instruction),
+    destination: { id, workspace, ...(destination ?? { node: node.id, title: node.title, agent: AGENT_NAMES[agent] ?? agent }) },
+  }
+  runs.set(key, run)
+  saveReply(run)
+  version++
+  listeners.forEach(listener => listener())
+  try {
+    const worktree = await invoke<string>('agent_run', { run: id, agent, workspace, node: node.id, project, branch, instruction, base: base || null, context: context || null, model: model ?? modelFor(node), historyIndex: historyIndex ?? null, draft: draft ?? false })
+    update(key, r => ({ ...r, worktree, status: r.running ? 'Working…' : r.status }))
+  } catch (e) {
+    update(key, r => ({ ...r, running: false, finishedAt: Date.now(), status: String(e) }))
+    throw e
+  }
+}
+const keyFor = (runId: string) => [...runs.entries()].find(([, run]) => run.id === runId)?.[0]
+let wired: Promise<unknown> | undefined
+function wire() {
+  return wired ??= Promise.all([listen<{ run: string; stream: string; line: string }>('agent-output', ({ payload }) => {
+    const key = keyFor(payload.run)
+    if (!key) return
+    const text = readable(payload.line, payload.stream)
+    const append = payload.stream === 'stdout' ? replyUpdate(payload.line, text) : undefined
+    if (!text && !append) return
+    update(key, run => ({
+      ...run,
+      ...(append ? mergeReply(run, append) : {}),
+      lines: text ? [...run.lines, text].slice(-400) : run.lines,
+    }))
+  }),
+  listen<{ run: string; code: number | null; commit: string | null; message: string }>('agent-exit', ({ payload }) => {
+    const key = keyFor(payload.run)
+    const finished = key ? runs.get(key) : undefined
+    const completed = finished?.destination
+    if (payload.code === 0 && finished?.startedAt) recordDuration(completed?.agent ?? AGENT_NAMES[finished.agent] ?? finished.agent, finished.agent,
+      (Date.now() - finished.startedAt) / 1000, finished.kind, finished.lines.filter(line => line.startsWith('→')).length)
+    if (payload.code === 0 && completed && !notices.some(notice => notice.id === completed.id)) {
+      saveNotices([...notices, completed])
+    }
+    if (key) update(key, run => ({ ...run, running: false, finishedAt: Date.now(), succeeded: payload.code === 0, commit: payload.code === 0 ? payload.commit ?? undefined : undefined, status: payload.message }))
+  })])
+}
+
+type ReplyUpdate = { kind: 'start' | 'delta' | 'snapshot' | 'result'; text: string; id?: string }
+
+export function replyUpdate(line: string, readableLine: string): ReplyUpdate | undefined {
+  try {
+    const event = JSON.parse(line)
+    if (event.type === 'stream_event') {
+      const part = event.event
+      if (part?.type === 'content_block_start' && part.content_block?.type === 'text') {
+        return { kind: 'start', text: part.content_block.text ?? '', id: 'claude:message' }
+      }
+      if (part?.type === 'content_block_delta' && part.delta?.type === 'text_delta') {
+        return { kind: 'delta', text: part.delta.text, id: 'claude:message' }
+      }
+      return
+    }
+    if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+      const text = event.message.content.filter((part: { type?: string }) => part.type === 'text')
+        .map((part: { text?: string }) => part.text ?? '').join('\n')
+      return text ? { kind: 'snapshot', text } : undefined
+    }
+    if (event.type === 'result' && typeof event.result === 'string') return { kind: 'result', text: event.result }
+    const item = event.item ?? event.msg
+    if (item?.type === 'agent_message' && typeof item.id === 'string' && readableLine) {
+      return { kind: 'snapshot', text: readableLine, id: item.id }
+    }
+  } catch { /* Plain text replies are already readable. */ }
+  return readableLine && !/^[→!✓]/.test(readableLine) ? { kind: 'snapshot', text: readableLine } : undefined
+}
+
+export function mergeReply(run: Pick<Run, 'reply' | 'replyBlock'>, incoming: ReplyUpdate): Pick<Run, 'reply' | 'replyBlock'> {
+  const { reply, replyBlock } = run
+  const { kind, text, id } = incoming
+  const activeClaude = replyBlock?.id.startsWith('claude:')
+  const matching = replyBlock && (replyBlock.id === id || (!id && activeClaude))
+  if (kind === 'start' || kind === 'delta') {
+    if (matching) {
+      const separator = replyBlock.start > reply.length ? '\n\n' : kind === 'start' && reply.length > replyBlock.start ? '\n' : ''
+      return { reply: reply + separator + text, replyBlock }
+    }
+    const separator = reply ? '\n\n' : ''
+    return { reply: text ? reply + separator + text : reply, replyBlock: { id: id!, start: reply.length + separator.length } }
+  }
+  if (kind === 'snapshot' && matching) {
+    const start = replyBlock.start
+    const prefix = reply.slice(0, start)
+    const updated = activeClaude && !prefix.endsWith('\n\n') && prefix ? prefix + '\n\n' + text : prefix + text
+    return { reply: updated, replyBlock: id ? { id, start } : undefined }
+  }
+  const clean = text.trim()
+  if (!clean || reply.trim() === clean || reply.trimEnd().endsWith(`\n${clean}`)) return { reply, replyBlock }
+  const separator = reply ? '\n\n' : ''
+  return { reply: reply + separator + text, replyBlock: id ? { id, start: reply.length + separator.length } : undefined }
+}
+
+/** Turns Claude Code stream-json and Codex --json events into short readable lines. */
+export function readable(line: string, stream: string): string {
+  if (stream === 'stderr') return line.trim() ? `! ${line}` : ''
+  let event: any
+  try { event = JSON.parse(line) } catch { return line }
+  if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+    return event.message.content.map((part: any) =>
+      part.type === 'text' ? part.text : part.type === 'tool_use' ? `→ ${part.name} ${summarize(part.input)}` : '').filter(Boolean).join('\n')
+  }
+  if (event.type === 'result') return `✓ ${event.result ?? event.subtype ?? 'done'}`
+  const item = event.item ?? event.msg
+  if (item?.type === 'agent_message') return item.text ?? item.message ?? ''
+  if (item?.type === 'command_execution' && event.type === 'item.started') return `→ ${item.command}`
+  if (item?.type === 'file_change' && event.type === 'item.completed') return `→ edited ${(item.changes ?? []).map((c: any) => c.path).join(', ')}`
+  if (event.type === 'error' || event.type === 'turn.failed') return `! ${event.message ?? event.error?.message ?? 'error'}`
+  return ''
+}
+function summarize(input: any) {
+  if (!input) return ''
+  const value = input.command ?? input.file_path ?? input.pattern ?? input.path ?? ''
+  return String(value).slice(0, 140)
+}
+
+export function defaultBranch(node: KnowledgeNode) {
+  // Generated IDs are UUIDs; give those a readable branch such as `codex/1a2b3c4d`.
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/.test(node.id)) return `${agentFor(node) ?? 'tw'}/${node.id.slice(0, 8)}`
+  return /^[a-z0-9][a-z0-9-]{0,60}$/.test(node.id) ? node.id : `tw/${node.id.slice(0, 8)}`
+}
+function defaultInstruction(node: KnowledgeNode) {
+  if (node.kind === 'decision') return 'Build this decision as the next version. Follow each picked part and its rationale.'
+  if (node.kind === 'project') return 'Build your own take on the next version as this proposal. Keep the existing facts and content; do not invent details.'
+  return `Work on “${node.title}”.`
+}
+
+export function AgentPanel({ graph, node }: { graph: Graph; node: KnowledgeNode }) {
+  const [agents, setAgents] = useState<AgentInfo[]>([])
+  const [agent, setAgent] = useState(() => agentFor(node) ?? 'claude')
+  const [project, setProject] = useState(graph.projects[0]?.id ?? '')
+  const [branch, setBranch] = useState(() => defaultBranch(node))
+  const [instruction, setInstruction] = useState('')
+  const [options, setOptions] = useState(false)
+  const [error, setError] = useState('')
+  const key = `${graph.id}/${node.id}`
+  useRuns()
+  const run = runs.get(key)
+
+  const [missing, setMissing] = useState('')
+  useEffect(() => { wire(); listAgents().then(setAgents).catch(e => setError(String(e))) }, [])
+  const chosen = agents.find(a => a.id === agent)
+  useEffect(() => {
+    setMissing('')
+    if (agents.length && !chosen?.path) scanTools().then(tools => setMissing(tools.find(t => t.id === agent)?.hint ?? '')).catch(() => {})
+  }, [agents, agent, chosen?.path])
+  const name = node.title.includes(' · ') ? node.title.split(' · ').slice(1).join(' · ') : chosen?.name ?? 'the agent'
+
+  async function start() {
+    setError('')
+    try {
+      await startRun({ workspace: graph.id, node, agent, project, branch: branch.trim(), instruction: instruction.trim() || defaultInstruction(node) })
+      setInstruction('')
+    } catch (e) { setError(String(e)) }
+  }
+
+  return <section className="agent-panel" aria-label="Ask the agent">
+    <form className="agent-row" onSubmit={event => { event.preventDefault(); if (!run?.running) void start() }}>
+      <Bot size={15} />
+      <input value={instruction} onChange={e => setInstruction(e.target.value)} maxLength={20000} disabled={run?.running}
+        placeholder={run?.running ? `${name} is working…` : `Ask ${name} to change this version…`} aria-label={`Instruction for ${name}`} />
+      {run?.running
+        ? <button type="button" className="button subtle" onClick={() => void invoke('agent_stop', { run: run.id }).catch(e => setError(String(e)))}><Square size={13} /> Stop</button>
+        : <button className="button primary" disabled={!chosen?.path || !branch.trim() || !project}><Play size={13} /> {node.git ? 'Rebuild' : 'Build'}</button>}
+      <button type="button" className="agent-options-toggle" aria-expanded={options} onClick={() => setOptions(v => !v)}>Options</button>
+    </form>
+    {options && <div className="agent-controls">
+      <label className="field">Agent
+        <select value={agent} onChange={e => setAgent(e.target.value)} disabled={run?.running}>
+          {agents.map(a => <option key={a.id} value={a.id} disabled={!a.path}>{a.name}{a.path ? '' : ' (not installed)'}</option>)}
+        </select>
+      </label>
+      {graph.projects.length > 1 && <label className="field">Project
+        <select value={project} onChange={e => setProject(e.target.value)} disabled={run?.running}>
+          {graph.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+      </label>}
+      <label className="field">Branch
+        <input value={branch} onChange={e => setBranch(e.target.value)} disabled={run?.running} maxLength={100} />
+      </label>
+    </div>}
+    {agents.length > 0 && !chosen?.path && <p className="muted">{missing || `${chosen?.name ?? agent} isn't on this Mac.`}</p>}
+    {error && <p className="error" role="alert">{error}</p>}
+    {run?.status && <p className="muted agent-status">{run.status}</p>}
+    {run && run.lines.length > 0 && <pre className="agent-log" aria-live="polite">{run.lines.join('\n')}</pre>}
+  </section>
+}
+
+/** What a finished run did, in a few words: how long, whether code changed, whether it's backed up. */
+function outcome(run: Run) {
+  const seconds = run.startedAt && run.finishedAt ? Math.max(1, Math.round((run.finishedAt - run.startedAt) / 1000)) : undefined
+  const took = seconds === undefined ? '' : seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min${seconds % 60 ? ` ${seconds % 60} s` : ''}`
+  if (!run.succeeded) {
+    const reason = run.status.replace(/^Exited with .*?\.\s*/, '').trim() || run.status
+    return { ok: false, text: /^Stopped/.test(run.status) ? 'Stopped' : 'Didn’t finish', detail: reason, took }
+  }
+  const notSent = /Not sent to GitHub: (.*?)(?:$| Saved to GitHub)/.exec(run.status)?.[1]
+  const kept = /working copy was kept: (.*)$/.exec(run.status)?.[1]
+  const facts = [
+    run.commit ? `Changed code · ${run.commit.slice(0, 7)}` : 'No code changes',
+    run.commit && /Saved to GitHub/.test(run.status) ? 'Backed up to GitHub' : '',
+  ].filter(Boolean)
+  const warning = notSent ? `Not backed up: ${notSent}` : kept ? `Working copy kept: ${kept}` : /Could not/.test(run.status) ? run.status.replace(/^Finished\.\s*/, '') : ''
+  return { ok: true, text: facts.join(' · '), detail: warning, took }
+}
+
+/** An agent run on a node: the building-bridge progress while it works, then one quiet line about what it did. */
+export function RunProgress({ graph, node, storageKey }: { graph: Graph; node: KnowledgeNode; collapseLog?: boolean; storageKey?: string }) {
+  useRuns()
+  const run = agentRun(graph.id, node.id, storageKey)
+  const [error, setError] = useState('')
+  const [log, setLog] = useState(false)
+  // When a run finishes on screen, the bridge completes and says "Done" for a moment before folding away.
+  const [justFinished, setJustFinished] = useState(false)
+  const wasRunning = useRef(run?.running)
+  useEffect(() => {
+    if (wasRunning.current && run && !run.running) {
+      setJustFinished(true)
+      const timer = window.setTimeout(() => setJustFinished(false), 1800)
+      wasRunning.current = false
+      return () => window.clearTimeout(timer)
+    }
+    wasRunning.current = run?.running
+  }, [run?.running])
+  if (!run) return null
+  const who = run.destination?.agent ?? AGENT_NAMES[run.agent] ?? run.agent
+  const steps = run.lines.filter(line => line.startsWith('→'))
+  const stop = () => void invoke('agent_stop', { run: run.id }).catch(e => setError(String(e)))
+  const done = outcome(run)
+  return <section className="run-progress" aria-label="AI progress">
+    {error && <p className="error" role="alert">{error}</p>}
+    {(run.running || justFinished) && run.startedAt
+      ? <RunEstimate startedAt={run.startedAt} finishedAt={run.running ? undefined : run.finishedAt ?? Date.now()} who={who} agent={run.agent} kind={run.kind ?? 'change'}
+        steps={steps.length} step={stepLabel(steps.at(-1))?.slice(0, 140)} stop={run.running ? stop : undefined} />
+      : <div className={`run-done${done.ok ? '' : ' failed'}`}>
+        {done.ok ? <Check size={13} /> : <TriangleAlert size={13} />}
+        <span>{done.text}{done.took && <span className="run-took"> · {done.took}</span>}</span>
+        {run.lines.length > 0 && <button type="button" className="run-log-toggle" aria-expanded={log} onClick={() => setLog(v => !v)}>{log ? 'Hide details' : 'Details'}</button>}
+      </div>}
+    {!run.running && done.detail && !justFinished && <p className="run-warning">{done.detail}</p>}
+    {log && !run.running && <pre className="agent-log">{run.lines.join('\n')}</pre>}
+  </section>
+}

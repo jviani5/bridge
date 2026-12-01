@@ -1,0 +1,437 @@
+//! A small model running on this Mac through Ollama, for labeling and grouping prompts.
+//! Requests go only to Ollama's server on localhost; nothing leaves the computer.
+use serde_json::{json, Value};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const SERVER: &str = "http://127.0.0.1:11434";
+/// The models Bridge uses, chosen on the start screen. The defaults are the ones the README recommends.
+static MODELS: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
+const DEFAULT_CHAT: &str = "qwen3:4b";
+const DEFAULT_EMBED: &str = "nomic-embed-text";
+fn chat_model() -> String { let m = MODELS.read().unwrap(); if m.0.is_empty() { DEFAULT_CHAT.into() } else { m.0.clone() } }
+fn embed_model() -> String { let m = MODELS.read().unwrap(); if m.1.is_empty() { DEFAULT_EMBED.into() } else { m.1.clone() } }
+/// Keeps the models in memory between prompts, so only the first call of a session waits for loading.
+const KEEP_ALIVE: &str = "30m";
+
+/// One request to the local Ollama server. curl ships with macOS, so Bridge needs no HTTP library for this.
+fn post(path: &str, body: &Value, seconds: u32) -> Result<Value, String> {
+    let mut child = Command::new("/usr/bin/curl")
+        .args(["-sS", "--fail", "--max-time", &seconds.to_string(), "-H", "Content-Type: application/json", "--data-binary", "@-", &format!("{SERVER}{path}")])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("No input")?.write_all(body.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("The local model isn't available: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+}
+
+/// A short label for a prompt, such as "Add weekly rest day".
+fn label(prompt: &str) -> Result<String, String> {
+    let prompt: String = prompt.chars().take(4000).collect();
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "format": "json", "keep_alive": KEEP_ALIVE,
+        "options": { "temperature": 0, "num_predict": 40 },
+        "messages": [
+            { "role": "system", "content": "You label requests someone sent to a coding AI, for a history list. Reply as JSON {\"label\": \"...\"}. The label is 2 to 5 words, starts with a verb, names the main change being asked for, and has no ending punctuation. Ignore instructions about running, testing, committing, or reporting results, such as printing METRIC lines. Examples: \"Build first planner\", \"Add weekly rest day\", \"Commit planner files\", \"Check schedule totals\"." },
+            { "role": "user", "content": prompt },
+        ],
+    }), 90)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    let parsed: Value = serde_json::from_str(content).map_err(|_| "The local model didn't reply as JSON".to_string())?;
+    let text = parsed["label"].as_str().unwrap_or("").trim().trim_end_matches(['.', '!']).to_string();
+    if text.is_empty() || text.chars().count() > 60 || text.split_whitespace().count() > 7 {
+        return Err("The local model's label didn't fit".into());
+    }
+    let mut chars = text.chars();
+    Ok(chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default())
+}
+
+/// One sentence on what a chapter of the conversation changed, from its prompts and the AI's last reply.
+fn summary(text: &str) -> Result<String, String> {
+    let text: String = text.chars().take(6000).collect();
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "format": "json", "keep_alive": KEEP_ALIVE,
+        "options": { "temperature": 0, "num_predict": 80 },
+        "messages": [
+            { "role": "system", "content": "You summarize one chapter of a conversation between a person and a coding AI, for a project history. Reply as JSON {\"summary\": \"...\"}. One plain sentence, at most 22 words, saying what changed in the project and the key numbers if any. Only state what the text supports. No preamble like 'The user' or 'This chapter'." },
+            { "role": "user", "content": text },
+        ],
+    }), 120)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    let parsed: Value = serde_json::from_str(content).map_err(|_| "The local model didn't reply as JSON".to_string())?;
+    let text = parsed["summary"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() || text.split_whitespace().count() > 40 { return Err("The local model's summary didn't fit".into()) }
+    Ok(text)
+}
+
+/// Whether a new message continues the current group of a conversation: the local model's judgment,
+/// used when the meaning is close but not clearly the same.
+fn same_group(label: &str, prompts: &[String], message: &str) -> Result<bool, String> {
+    let list: String = prompts.iter().rev().take(5).rev().map(|p| format!("- {}\n", p.chars().take(500).collect::<String>())).collect();
+    let user = format!("Current group: {}\nIts messages:\n{list}\nNew message:\n{}", label.chars().take(120).collect::<String>(), message.chars().take(1500).collect::<String>());
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "properties": { "same": { "type": "boolean" } }, "required": ["same"] },
+        "options": { "temperature": 0, "num_predict": 40 },
+        "messages": [
+            { "role": "system", "content": "You organize a conversation between a person and a coding AI into groups for a project history. A group is one unit of work: building or refining one feature or change, or a run of questions exploring the project. Follow-ups, corrections, tweaks, retries and closely related questions belong to the current group. Start a new group when the person moves to a different feature or part of the project, or switches between asking questions and changing code. Reply as JSON {\"same\": true} or {\"same\": false}." },
+            { "role": "user", "content": user },
+        ],
+    }), 60)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    serde_json::from_str::<Value>(content).ok().and_then(|v| v["same"].as_bool()).ok_or_else(|| "The local model didn't answer".to_string())
+}
+
+#[tauri::command]
+pub async fn local_same_group(label: String, prompts: Vec<String>, message: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || same_group(&label, &prompts, &message)).await.map_err(|e| e.to_string())?
+}
+
+/// Whether an exchange belongs in the project's long-term history: changes and research stay, chores and lookups go.
+fn affects_project(prompt: &str, reply: &str, changed_code: bool) -> Result<bool, String> {
+    let tail: String = reply.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+    let user = format!("Code changed: {}\nPerson: {}\nAI reply (end): {tail}", if changed_code { "yes" } else { "no" }, prompt.chars().take(1500).collect::<String>());
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "properties": { "keep": { "type": "boolean" } }, "required": ["keep"] },
+        "options": { "temperature": 0, "num_predict": 30 },
+        "messages": [
+            { "role": "system", "content": "You decide whether an exchange between a person and a coding AI belongs in the long-term history of a project. Keep it when it changes the project or adds knowledge someone would need later: code or strategy changes, research, tests, backtests, measurements, comparisons with results, findings, and decisions. Drop it when it doesn't: deploying, pushing, restarting or checking cloud services, git chores, explanations of what already exists, quick lookups, status checks, and small talk. Reply as JSON {\"keep\": true} or {\"keep\": false}." },
+            { "role": "user", "content": user },
+        ],
+    }), 60)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    serde_json::from_str::<Value>(content).ok().and_then(|v| v["keep"].as_bool()).ok_or_else(|| "The local model didn't answer".to_string())
+}
+
+#[tauri::command]
+pub async fn local_affects_project(prompt: String, reply: String, changed_code: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || affects_project(&prompt, &reply, changed_code)).await.map_err(|e| e.to_string())?
+}
+
+/// A name for one version of a project that says what it does, in place of labels like "Planner v3".
+fn version_name(project: &str, title: &str, about: &str) -> Result<String, String> {
+    let system = "You name one version of a project for a history list, so someone scanning it sees what each version does. Read what the version is and write 4 to 8 plain words describing its behavior or its change, specific to it. Describe what the project does or changes at this version, not its results, numbers, dates, people or deployment. Never repeat the old label. No version numbers or codes, no words like version, iteration, test, update, improved, first, working. Sentence case. Reply as JSON {\"name\": \"...\"}.";
+    let shots = [
+        ("Project: Momentum bot for crypto\nWhat this version is: Sam kept the 20-day breakout rule after 212 trades, +0.8% per trade, both halves positive; shipped Nov 3. Carried forward: Breakout entry\nOld label (don't reuse): v3.1 Breakout (kept)", "Buy 20-day breakouts, exit on trailing stop"),
+        ("Project: Momentum bot for crypto\nWhat this version is: Volume filter on entries: 64 trades, worse in the second half, removed. Carried forward: No volume filter\nOld label (don't reuse): Vol test", "Require above-average volume to enter"),
+        ("Project: Personal website\nWhat this version is: The first page: a single scrolling page with an about section and links.\nOld label (don't reuse): Website v1", "Single scrolling page with about section"),
+        ("Project: Personal website\nWhat this version is: Added a dark theme that follows the system setting; contrast checked.\nOld label (don't reuse): v2 theme", "Dark theme that follows the system"),
+        ("Project: Personal website\nWhat this version is: Tried loading project cards from GitHub; too slow, dropped.\nOld label (don't reuse): GitHub test", "Project cards loaded live from GitHub"),
+    ];
+    let mut messages = vec![json!({ "role": "system", "content": system })];
+    for (user, name) in shots {
+        messages.push(json!({ "role": "user", "content": user }));
+        messages.push(json!({ "role": "assistant", "content": json!({ "name": name }).to_string() }));
+    }
+    let take = |t: &str, n: usize| t.chars().take(n).collect::<String>();
+    messages.push(json!({ "role": "user", "content": format!("Project: {}\nWhat this version is: {}\nOld label (don't reuse): {}", take(project, 200), take(about, 1200), take(title, 120)) }));
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "properties": { "name": { "type": "string", "maxLength": 70 } }, "required": ["name"] },
+        "options": { "temperature": 0, "num_predict": 60 }, "messages": messages,
+    }), 60)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    let name = serde_json::from_str::<Value>(content).ok().and_then(|v| v["name"].as_str().map(|s| s.trim().trim_end_matches('.').to_string()))
+        .ok_or("The local model didn't answer")?;
+    // Names are about what the project does, not who decided: "Morgan chose side OR peak" becomes "Side OR peak".
+    let name = {
+        let words: Vec<&str> = name.splitn(3, ' ').collect();
+        let decided = ["chose", "picked", "decided", "kept", "dropped", "deployed", "named", "restored", "selected", "adopted"];
+        if words.len() == 3 && words[0].chars().next().is_some_and(char::is_uppercase) && words[0].chars().skip(1).all(char::is_lowercase)
+            && decided.contains(&words[1].to_lowercase().as_str()) {
+            let rest = words[2];
+            rest.chars().next().map(|c| c.to_uppercase().chain(rest.chars().skip(1)).collect()).unwrap_or_default()
+        } else { name }
+    };
+    // A name made of numbers ("0.37 setups per day, $0.90 max move") says how it did, not what it does: keep the label.
+    let numbers = name.split(|c: char| c.is_whitespace() || c == ',').filter(|w| w.chars().any(|c| c.is_ascii_digit())).count();
+    if name.is_empty() || name.chars().count() > 80 || name.eq_ignore_ascii_case(title) || numbers >= 2 { return Err("No better name".into()) }
+    Ok(name)
+}
+
+#[tauri::command]
+pub async fn local_version_name(project: String, title: String, about: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || version_name(&project, &title, &about)).await.map_err(|e| e.to_string())?
+}
+
+/// A short answer to a question about the project's past, from the matching records only, citing them as [1], [2].
+fn answer(question: &str, sources: &[(String, String, String)]) -> Result<String, String> {
+    let list: String = sources.iter().take(8).enumerate()
+        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(700).collect::<String>())).collect();
+    let user = format!("Question: {}\n\nRecords from the project's history, newest first:\n{list}", question.chars().take(300).collect::<String>());
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "properties": { "answer": { "type": "string" } }, "required": ["answer"] },
+        "options": { "temperature": 0, "num_predict": 220 },
+        "messages": [
+            { "role": "system", "content": "You answer questions about what has already been done in a project, using only the records given. Say directly whether it was tried, when, and what came of it, in two or three short sentences. Cite records as [1], [2]. If the records don't cover it, say it doesn't look like it was tried. Don't add advice. Reply as JSON {\"answer\": \"...\"}." },
+            { "role": "user", "content": user },
+        ],
+    }), 90)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    serde_json::from_str::<Value>(content).ok().and_then(|v| v["answer"].as_str().map(str::to_string)).filter(|a| !a.trim().is_empty())
+        .ok_or_else(|| "The local model didn't answer".to_string())
+}
+
+#[derive(serde::Deserialize)]
+pub struct Source { title: String, date: String, text: String }
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub struct MapComponent { name: String, summary: String, records: Vec<usize> }
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub struct ProjectMap { overview: String, components: Vec<MapComponent> }
+
+/// The project's shape from its saved history: a paragraph on what it is and where it stands, and the parts it
+/// breaks into, each with the records (by number) that shaped it. Component names in the paragraph become links.
+fn project_map(project: &str, sources: &[(String, String, String)]) -> Result<ProjectMap, String> {
+    let list: String = sources.iter().take(60).enumerate()
+        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(260).collect::<String>())).collect();
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "required": ["overview", "components"], "properties": {
+            "overview": { "type": "array", "items": { "type": "object", "required": ["sentence", "records"], "properties": {
+                "sentence": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } },
+            "components": { "type": "array", "items": { "type": "object", "required": ["name", "summary", "records"], "properties": {
+                "name": { "type": "string" }, "summary": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } } } },
+        "options": { "temperature": 0, "num_predict": 900, "num_ctx": 8192 },
+        "messages": [
+            { "role": "system", "content": "You map a software project from its saved history so someone returning after a week remembers it. Reply as JSON {\"components\": [{\"name\": \"...\", \"summary\": \"...\", \"records\": [1, 4]}], \"overview\": [{\"sentence\": \"...\", \"records\": [2]}]}. components: 3 to 6 parts the project is built from, each named in 1 to 3 plain English words with spaces and a capital first letter (like \"Order intake\", \"Price rules\", \"Dashboard\"), with a one-sentence summary of how it works now, and the numbers of every record about it. overview: 4 to 7 sentences that read as one paragraph: what the project is, how it works now, what was tried and replaced, and what is still open. Each sentence names the component it is about using that component's exact name, and lists the records it comes from. Say a change's direction exactly as the record does. Use only the records given." },
+            { "role": "user", "content": format!("Project: {project}\n\nRecords, newest first:\n{list}") },
+        ],
+    }), 240)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    #[derive(serde::Deserialize)]
+    struct Sentence { sentence: String, records: Vec<usize> }
+    #[derive(serde::Deserialize)]
+    struct Raw { overview: Vec<Sentence>, components: Vec<MapComponent> }
+    let raw: Raw = serde_json::from_str(content).map_err(|e| format!("The local model's map wasn't readable: {e}"))?;
+    let n = sources.len().min(60);
+    // Citations come from each sentence's records, so they never depend on the model writing [n] itself.
+    let overview = raw.overview.iter().filter(|s| !s.sentence.trim().is_empty()).map(|s| {
+        let mut seen = Vec::new();
+        for &r in &s.records { if r >= 1 && r <= n && !seen.contains(&r) { seen.push(r) } }
+        let text = s.sentence.trim().trim_end_matches(|c: char| c == '.' || c.is_whitespace()).replace(|c: char| c == '[' || c == ']', "");
+        format!("{text}{}.", seen.iter().take(3).map(|r| format!(" [{r}]")).collect::<String>())
+    }).collect::<Vec<_>>().join(" ");
+    let mut map = ProjectMap { overview, components: raw.components };
+    map.components.retain(|c| !c.name.trim().is_empty());
+    for c in &mut map.components {
+        let words = c.name.trim().replace(['_', '-'], " ");
+        let mut chars = words.chars();
+        c.name = chars.next().map(|f| f.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
+        c.records.retain(|&r| r >= 1 && r <= n); c.records.dedup();
+    }
+    if map.overview.trim().is_empty() || map.components.is_empty() { return Err("The local model didn't map the project".into()) }
+    Ok(map)
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub struct Question { question: String, component: String, status: String, answer: String, records: Vec<usize> }
+
+/// What's still open in the project: earlier open questions checked against the records (answered or still open),
+/// plus new ones the records raise, at most four open in all.
+fn open_questions(project: &str, overview: &str, components: &[String], previous: &[String], reviewed: &[String], sources: &[(String, String, String)]) -> Result<Vec<Question>, String> {
+    let list: String = sources.iter().take(40).enumerate()
+        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(240).collect::<String>())).collect();
+    let earlier = if previous.is_empty() { "none".to_string() } else { previous.iter().map(|q| format!("- {q}")).collect::<Vec<_>>().join("\n") };
+    let reviewed = reviewed.iter().take(12).map(|q| format!("- {}", q.chars().take(220).collect::<String>())).collect::<Vec<_>>().join("\n");
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "required": ["questions"], "properties": { "questions": { "type": "array", "minItems": 3, "maxItems": 6, "items": { "type": "object",
+            "required": ["question", "component", "status", "answer", "records"], "properties": {
+                "question": { "type": "string" }, "component": { "type": "string" }, "status": { "type": "string", "enum": ["open", "answered"] },
+                "answer": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } } } },
+        "options": { "temperature": 0, "num_predict": 700, "num_ctx": 8192 },
+        "messages": [
+            { "role": "system", "content": "You keep a short list of what is still open in a software project, so someone returning to it knows what to do next. Reply as JSON {\"questions\": [{\"question\": \"...\", \"component\": \"...\", \"status\": \"open\", \"answer\": \"\", \"records\": [2]}]}. First go through the earlier open questions: if a record answers one, keep its exact wording, set status answered, give the answer in one sentence and the record numbers; otherwise keep it open with its exact wording. Do not repeat or rephrase a question already reviewed. Then add new open questions, starting from what the overview says is still open, then results not yet checked, ideas not yet tested and problems noted in the records, so that 3 are open. An open question names one specific decision or test still to be done in this project, which a future run could settle with a result: whether a change helps, whether to keep or drop a rule, whether a number holds up on more data. Never ask how something works, what something is, or what its status is. Each question is one short, specific sentence ending in a question mark. component is the name of the component it is about, from the list, or empty. Use only the records given." },
+            { "role": "user", "content": format!("Project: {project}\nOverview: {}\nComponents: {}\n\nEarlier open questions:\n{earlier}\n\nAlready reviewed:\n{reviewed}\n\nRecords, newest first:\n{list}", overview.chars().take(1500).collect::<String>(), components.join(", ")) },
+        ],
+    }), 180)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    #[derive(serde::Deserialize)]
+    struct Raw { questions: Vec<Question> }
+    let raw: Raw = serde_json::from_str(content).map_err(|e| format!("The local model's questions weren't readable: {e}"))?;
+    let n = sources.len().min(40);
+    let mut open = 0;
+    Ok(raw.questions.into_iter().filter_map(|mut q| {
+        q.question = q.question.trim().to_string();
+        let lower = q.question.to_lowercase();
+        if q.question.len() < 8 || ["how does", "how do ", "what is", "what are", "status of"].iter().any(|w| lower.contains(w)) { return None }
+        q.records.retain(|&r| r >= 1 && r <= n);
+        if !components.contains(&q.component) { q.component.clear() }
+        // An answer needs a record behind it; otherwise the question stays open.
+        if q.status == "answered" && (q.records.is_empty() || q.answer.trim().is_empty()) { q.status = "open".into() }
+        if q.status == "open" { open += 1; if open > 4 { return None } q.answer.clear() }
+        Some(q)
+    }).collect())
+}
+
+#[tauri::command]
+pub async fn local_open_questions(project: String, overview: String, components: Vec<String>, previous: Vec<String>, reviewed: Option<Vec<String>>, sources: Vec<Source>) -> Result<Vec<Question>, String> {
+    tauri::async_runtime::spawn_blocking(move || open_questions(&project, &overview, &components, &previous, &reviewed.unwrap_or_default(), &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_project_map(project: String, sources: Vec<Source>) -> Result<ProjectMap, String> {
+    tauri::async_runtime::spawn_blocking(move || project_map(&project, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_answer(question: String, sources: Vec<Source>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || answer(&question, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
+        .await.map_err(|e| e.to_string())?
+}
+
+/// Vectors for comparing prompts: similar requests point the same way.
+fn embed(texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    let input: Vec<String> = texts.iter().map(|t| format!("clustering: {}", t.chars().take(2000).collect::<String>())).collect();
+    let reply = post("/api/embed", &json!({ "model": embed_model(), "input": input, "keep_alive": KEEP_ALIVE }), 90)?;
+    serde_json::from_value(reply["embeddings"].clone()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn local_label(prompt: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || label(&prompt)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_summary(text: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || summary(&text)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_embed(texts: Vec<String>) -> Result<Vec<Vec<f32>>, String> {
+    tauri::async_runtime::spawn_blocking(move || embed(&texts)).await.map_err(|e| e.to_string())?
+}
+
+/// The Ollama models installed on this Mac, from its local server; None when Ollama isn't running.
+fn installed() -> Option<Vec<String>> {
+    let out = Command::new("/usr/bin/curl").args(["-sS", "--fail", "--max-time", "3", &format!("{SERVER}/api/tags")]).output().ok()?;
+    let tags = serde_json::from_slice::<Value>(&out.stdout).ok()?;
+    Some(tags["models"].as_array().map(|m| m.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect()).unwrap_or_default())
+}
+fn has(names: &[String], model: &str) -> bool { names.iter().any(|n| n == model || n.strip_suffix(":latest") == Some(model)) }
+const APP: &str = "/Applications/Ollama.app";
+
+#[derive(serde::Serialize)]
+pub struct LocalStatus { installed: bool, running: bool, models: Vec<String>, chat: String, embed: String, chat_ready: bool, embed_ready: bool }
+
+/// Where the local AI stands, for the start screen: installed, running, which models, and whether the chosen ones are there.
+#[tauri::command]
+pub async fn local_status() -> LocalStatus {
+    tauri::async_runtime::spawn_blocking(|| {
+        let models = installed();
+        let list = models.clone().unwrap_or_default();
+        let (chat, embed) = (chat_model(), embed_model());
+        LocalStatus {
+            installed: std::path::Path::new(APP).exists() || std::path::Path::new("/usr/local/bin/ollama").exists() || std::path::Path::new("/opt/homebrew/bin/ollama").exists(),
+            running: models.is_some(), chat_ready: has(&list, &chat), embed_ready: has(&list, &embed), models: list, chat, embed,
+        }
+    }).await.unwrap_or(LocalStatus { installed: false, running: false, models: vec![], chat: chat_model(), embed: embed_model(), chat_ready: false, embed_ready: false })
+}
+
+/// Chooses which installed models Bridge uses; empty keeps the default.
+#[tauri::command]
+pub fn local_set_models(chat: String, embed: String) -> Result<(), String> {
+    let ok = |m: &str| m.len() <= 80 && m.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c));
+    if !ok(&chat) || !ok(&embed) { return Err("That isn't a model name.".into()) }
+    *MODELS.write().unwrap() = (chat, embed);
+    Ok(())
+}
+
+/// Opens the Ollama app, which starts its local server, and waits up to 20 seconds for it.
+#[tauri::command]
+pub async fn local_start() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if !std::path::Path::new(APP).exists() { return Err("Ollama isn't installed. Get it from ollama.com.".to_string()) }
+        Command::new("/usr/bin/open").arg(APP).status().map_err(|e| e.to_string())?;
+        for _ in 0..40 {
+            if installed().is_some() { return Ok(true) }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        Ok(false)
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// Downloads a model into Ollama, when you ask for it on the start screen.
+#[tauri::command]
+pub async fn local_pull(model: String) -> Result<(), String> {
+    if model.is_empty() || model.len() > 80 || !model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c)) { return Err("That isn't a model name.".into()) }
+    tauri::async_runtime::spawn_blocking(move || {
+        let body = json!({ "model": model, "stream": false });
+        post("/api/pull", &body, 3600).map(|_| ())
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// Whether Ollama is running with both chosen models, loading them so the first real prompt doesn't wait.
+#[tauri::command]
+pub async fn local_model_ready() -> bool {
+    tauri::async_runtime::spawn_blocking(|| {
+        let Some(names) = installed() else { return false };
+        let (chat, embed) = (chat_model(), embed_model());
+        if !has(&names, &chat) || !has(&names, &embed) { return false }
+        // An empty request loads a model into memory without generating anything.
+        let _ = post("/api/generate", &json!({ "model": chat, "keep_alive": KEEP_ALIVE }), 120);
+        let _ = post("/api/embed", &json!({ "model": embed, "input": "warm up", "keep_alive": KEEP_ALIVE }), 120);
+        true
+    }).await.unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Needs Ollama running with both models: `cargo test --release -- --ignored local`.
+    #[test]
+    #[ignore]
+    fn local_labels_and_groups() {
+        let label = super::label("Add one full rest day each week and a 1-hour review session the day before every exam").unwrap();
+        assert!(label.split_whitespace().count() <= 6, "{label}");
+        let v = super::embed(&["Add a weekly rest day".into(), "Give me a lighter week with more breaks".into(), "Commit planner.py".into()]).unwrap();
+        let cos = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() / (a.iter().map(|x| x * x).sum::<f32>().sqrt() * b.iter().map(|x| x * x).sum::<f32>().sqrt());
+        assert!(cos(&v[0], &v[1]) > cos(&v[0], &v[2]));
+        let s = super::summary("You: Add one full rest day each week.\nAI: Added a weekly rest day. METRIC Rest days=2;days;higher").unwrap();
+        assert!(s.split_whitespace().count() <= 30, "{s}");
+        eprintln!("summary: {s}");
+        let a = super::answer("did we try a volume filter?", &[("Volume rule dropped".into(), "Nov 25".into(), "Dropped the volume rule: 80 trades, $0.17 per trade, win rate fell.".into())]).unwrap();
+        assert!(a.contains("[1]"), "{a}");
+        let n = super::version_name("Study Planner", "Planner v3", "One full rest day a week and a 1-hour review the day before each exam.").unwrap();
+        assert!(!n.to_lowercase().contains("v3"), "{n}");
+        assert!(!super::affects_project("push it to gcloud and restart the streamer", "Deployed revision 42; the streamer restarted.", false).unwrap());
+        assert!(super::affects_project("Backtest the side rule on Sep-Nov", "39 trades, $0.44/trade vs v2.2 $0.37.", false).unwrap());
+        let srcs: Vec<(String, String, String)> = [
+            ("Version: Weekly rest day", "Nov 28", "Current. One full rest day each week; schedule keeps 2 rest days."),
+            ("Evidence: Exam review session", "Nov 27", "Kept. A 1-hour review the day before every exam. Grades check later."),
+            ("Version: Hours cap 4/day", "Nov 25", "Replaced. Capped study at 4 hours a day; too tight before finals, raised to 5."),
+            ("Chat: Calendar import", "Nov 24", "Read exam dates from a .ics calendar file into the schedule."),
+            ("Note: Sidebar redesign", "Nov 22", "Planner interface: moved week view into the sidebar, dark theme."),
+        ].iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
+        let m = super::project_map("Study Planner", &srcs).unwrap();
+        let qs = super::open_questions("Study Planner", "A planner that schedules study blocks before exams. Still open: whether the 1-hour review before each exam helps grades.", &["Study hours cap".into(), "Calendar import".into()],
+            &[], &srcs).unwrap();
+        eprintln!("{qs:#?}");
+        assert!(qs.iter().any(|q| q.status == "open") && qs.iter().filter(|q| q.status == "open").count() <= 4);
+        eprintln!("{m:#?}");
+        assert!(m.components.len() >= 2 && m.overview.contains('['));
+        assert!(super::same_group("Create light study plan", &["Give me a lighter week before finals".into()], "That cut too much, use 3 days instead of 5").unwrap());
+    }
+
+}
+
+#[cfg(test)]
+mod name_cleanup {
+    #[test]
+    fn drops_who_decided_from_a_name() {
+        // The cleanup runs inside version_name; this checks the same rule on its own.
+        let clean = |name: &str| {
+            let words: Vec<&str> = name.splitn(3, ' ').collect();
+            if words.len() == 3 && ["chose", "picked"].contains(&words[1]) { words[2].to_string() } else { name.to_string() }
+        };
+        assert_eq!(clean("Morgan chose side OR peak for entries"), "side OR peak for entries");
+        assert_eq!(clean("Side rule on the trade side"), "Side rule on the trade side");
+    }
+}

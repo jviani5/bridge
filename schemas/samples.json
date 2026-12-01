@@ -1,0 +1,293 @@
+[
+  {
+    "version": 1,
+    "id": "trading-bot",
+    "name": "Trading Bot",
+    "layout": "hierarchical",
+    "revision": "",
+    "sample": true,
+    "projects": [],
+    "nodes": [
+      {
+        "id": "trading-system",
+        "kind": "project",
+        "title": "Strategy evolution",
+        "summary": "Options levels as trading signals",
+        "x": 12,
+        "y": 143,
+        "body": "This fictional workspace illustrates how to document a strategy and its iterations."
+      },
+      {
+        "id": "v1",
+        "kind": "version",
+        "title": "V1",
+        "summary": "15-minute candles around options levels",
+        "x": 312,
+        "y": 143,
+        "body": "## Initial hypothesis\n\nIllustrative strategy using 15-minute candles around predefined options levels.\n\n## Verification\n\nNo test results are recorded."
+      },
+      {
+        "id": "v2",
+        "kind": "version",
+        "title": "V2",
+        "summary": "Added open-interest confirmation",
+        "x": 612,
+        "y": 143,
+        "body": "## What changed\n\nAdded an open-interest confirmation step to the illustrative strategy.\n\n## Open question\n\nDoes the filter discard otherwise useful setups?"
+      },
+      {
+        "id": "v3",
+        "kind": "version",
+        "title": "V3",
+        "summary": "One-minute candles at major volume levels",
+        "x": 912,
+        "y": 143,
+        "body": "## What changed\n\nThis example explores switching to one-minute candles and focusing on major volume levels.\n\n## Why it changed\n\nA shorter interval might show how price responds near a level before a 15-minute candle closes.\n\n## What remains uncertain\n\nThe effect on false entries and execution costs has yet to be tested. This is a fictional proposal."
+      },
+      {
+        "id": "liquidity",
+        "kind": "research",
+        "title": "Options liquidity",
+        "summary": "How liquidity may affect price near a level",
+        "x": 612,
+        "y": -17,
+        "body": "## Research question\n\nCompare activity near a level across different liquidity conditions.\n\nNo external source or findings have been recorded."
+      },
+      {
+        "id": "entry-filter",
+        "kind": "decision",
+        "title": "Entry filter",
+        "summary": "Removed low-volume entries",
+        "x": 912,
+        "y": 319,
+        "body": "## Rationale\n\nIn this sample decision, the team proposes excluding entries without sufficient activity near the observed level."
+      },
+      {
+        "id": "hypothesis",
+        "kind": "note",
+        "title": "Initial hypothesis",
+        "summary": "Watch price reactions around options levels",
+        "x": 312,
+        "y": 319,
+        "body": "An example note for the initial version. Record observations and uncertainty here."
+      },
+      {
+        "id": "confirmation-test",
+        "kind": "version",
+        "title": "V2 alternate",
+        "summary": "Compare a volume-based confirmation rule",
+        "x": 612,
+        "y": 448,
+        "body": "## Proposed experiment\n\nCompare a volume filter with the open-interest branch using the same fictional evaluation criteria."
+      }
+    ],
+    "edges": [
+      {
+        "id": "link-1",
+        "source": "trading-system",
+        "target": "v1",
+        "label": "starts with"
+      },
+      {
+        "id": "link-2",
+        "source": "v1",
+        "target": "v2",
+        "label": "evolves into"
+      },
+      {
+        "id": "link-3",
+        "source": "v2",
+        "target": "v3",
+        "label": "evolves into"
+      },
+      {
+        "id": "link-4",
+        "source": "v2",
+        "target": "confirmation-test",
+        "label": "branches to"
+      },
+      {
+        "id": "link-5",
+        "source": "liquidity",
+        "target": "v2",
+        "label": "informs"
+      },
+      {
+        "id": "link-6",
+        "source": "v1",
+        "target": "hypothesis",
+        "label": "documents"
+      },
+      {
+        "id": "link-7",
+        "source": "v3",
+        "target": "entry-filter",
+        "label": "records"
+      }
+    ]
+  },
+  {
+    "version": 1,
+    "id": "startup-ideas",
+    "name": "Startup Ideas",
+    "layout": "hierarchical",
+    "revision": "",
+    "sample": true,
+    "projects": [],
+    "nodes": [
+      {
+        "id": "field-notes",
+        "kind": "project",
+        "title": "Field Notes",
+        "summary": "Capture observations while offline",
+        "x": 0,
+        "y": 40,
+        "body": "Fictional startup concept for teams working in the field."
+      },
+      {
+        "id": "field-v2",
+        "kind": "version",
+        "title": "Field Notes pivot",
+        "summary": "Focus on equipment inspection teams",
+        "x": 290,
+        "y": 40,
+        "body": "## Proposed pivot\n\nExplore a narrower audience before building integrations."
+      },
+      {
+        "id": "offline",
+        "kind": "entity",
+        "title": "Local-first sync",
+        "summary": "Review offline conflict resolution",
+        "x": 290,
+        "y": 220,
+        "body": "A fictional shared technology reference."
+      },
+      {
+        "id": "studio",
+        "kind": "project",
+        "title": "Studio Inventory",
+        "summary": "Track shared equipment across small teams",
+        "x": 0,
+        "y": 220,
+        "body": "Fictional inventory startup concept."
+      },
+      {
+        "id": "interviews",
+        "kind": "research",
+        "title": "Customer interviews",
+        "summary": "Ask when teams lose track of equipment",
+        "x": 550,
+        "y": 106,
+        "body": "Planned interviews. No findings yet."
+      }
+    ],
+    "edges": [
+      {
+        "id": "link-1",
+        "source": "field-notes",
+        "target": "field-v2",
+        "label": "evolves into"
+      },
+      {
+        "id": "link-2",
+        "source": "studio",
+        "target": "offline",
+        "label": "uses"
+      },
+      {
+        "id": "link-3",
+        "source": "field-notes",
+        "target": "offline",
+        "label": "evaluates"
+      },
+      {
+        "id": "link-4",
+        "source": "interviews",
+        "target": "field-v2",
+        "label": "informs"
+      }
+    ]
+  },
+  {
+    "version": 1,
+    "id": "career-planning",
+    "name": "Career Planning",
+    "layout": "network",
+    "revision": "",
+    "sample": true,
+    "projects": [],
+    "nodes": [
+      {
+        "id": "goal",
+        "kind": "project",
+        "title": "Career goal",
+        "summary": "Build developer tools with direct user feedback",
+        "x": 294,
+        "y": 134,
+        "body": "Fictional career planning example."
+      },
+      {
+        "id": "platform",
+        "kind": "note",
+        "title": "Platform engineering",
+        "summary": "Explore tooling and infrastructure roles",
+        "x": 20,
+        "y": 35,
+        "body": "Compare work on internal tools with customer-facing developer products."
+      },
+      {
+        "id": "studio",
+        "kind": "entity",
+        "title": "Example studio",
+        "summary": "Research teams building developer tools",
+        "x": 564,
+        "y": 30,
+        "body": "This is a fictional employer profile."
+      },
+      {
+        "id": "skills",
+        "kind": "note",
+        "title": "Systems design",
+        "summary": "Practice designing reliable local workflows",
+        "x": 20,
+        "y": 270,
+        "body": "Prepare an example design and collect feedback."
+      },
+      {
+        "id": "portfolio",
+        "kind": "decision",
+        "title": "Portfolio focus",
+        "summary": "Publish one polished systems project",
+        "x": 560,
+        "y": 274,
+        "body": "A sample decision to prioritize a focused portfolio project."
+      }
+    ],
+    "edges": [
+      {
+        "id": "link-1",
+        "source": "platform",
+        "target": "goal",
+        "label": "aligns with"
+      },
+      {
+        "id": "link-2",
+        "source": "studio",
+        "target": "goal",
+        "label": "could support"
+      },
+      {
+        "id": "link-3",
+        "source": "skills",
+        "target": "platform",
+        "label": "supports"
+      },
+      {
+        "id": "link-4",
+        "source": "portfolio",
+        "target": "goal",
+        "label": "supports"
+      }
+    ]
+  }
+]

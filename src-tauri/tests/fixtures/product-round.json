@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "id": "test-product",
+  "name": "Test product",
+  "layout": "hierarchical",
+  "revision": "",
+  "sample": false,
+  "nodes": [
+    {
+      "id": "v1",
+      "kind": "version",
+      "title": "Product v1",
+      "summary": "Baseline",
+      "body": "",
+      "x": 0,
+      "y": 160
+    },
+    {
+      "id": "codex-proposal",
+      "kind": "project",
+      "title": "Codex proposal",
+      "summary": "Starter proposal · replace with Codex’s design",
+      "body": "",
+      "x": 330,
+      "y": 0
+    },
+    {
+      "id": "claude-proposal",
+      "kind": "project",
+      "title": "Claude proposal",
+      "summary": "Starter proposal · replace with Claude’s design",
+      "body": "",
+      "x": 330,
+      "y": 160
+    },
+    {
+      "id": "cursor-proposal",
+      "kind": "project",
+      "title": "Cursor proposal",
+      "summary": "Starter proposal · replace with Cursor’s design",
+      "body": "",
+      "x": 330,
+      "y": 320
+    }
+  ],
+  "edges": [
+    {
+      "id": "proposal-codex",
+      "source": "v1",
+      "target": "codex-proposal",
+      "label": "proposes"
+    },
+    {
+      "id": "proposal-claude",
+      "source": "v1",
+      "target": "claude-proposal",
+      "label": "proposes"
+    },
+    {
+      "id": "proposal-cursor",
+      "source": "v1",
+      "target": "cursor-proposal",
+      "label": "proposes"
+    }
+  ],
+  "projects": []
+}

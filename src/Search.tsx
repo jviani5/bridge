@@ -1,0 +1,218 @@
+import { invoke } from '@tauri-apps/api/core'
+import { Search as SearchIcon, X } from 'lucide-react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { embedNow, localModelReady, similarity, useLocalModel } from './localModel'
+
+/**
+ * Search across everything a project remembers: eras from its repository, chat groups, saved versions, notes,
+ * and filed evidence. The local model matches by meaning (plus exact words), results are listed newest first, and
+ * a short answer up top says whether it was tried and what came of it, citing the results.
+ */
+export type SearchItem = {
+  id: string
+  kind: 'era' | 'chat' | 'version' | 'note' | 'evidence'
+  title: string
+  at: string
+  status?: string
+  text: string
+  /** Where clicking it goes: "era:<id>", "chapter:<id>", "version:<node>", "note:<node>", or an evidence id. */
+  ref: string
+}
+type Match = SearchItem & { score: number; snippet: string }
+const ANSWERS = 'bridge.search-answers.v1'
+
+const kindWords: Record<SearchItem['kind'], string> = { era: 'Era', chat: 'Chat', version: 'Version', note: 'Note', evidence: 'Evidence' }
+const statusWords: Record<string, string> = { current: 'Current', kept: 'Kept', superseded: 'Replaced', rejected: 'Rejected', archived: 'Archived', info: 'Finding' }
+const stop = new Set(['the', 'and', 'did', 'we', 'have', 'has', 'what', 'was', 'were', 'with', 'for', 'that', 'this', 'how', 'are', 'any', 'try', 'tried', 'about', 'from', 'our', 'does', 'when'])
+const words = (text: string) => (text.toLowerCase().match(/[a-z0-9$.%+-]{3,}/g) ?? []).filter(w => !stop.has(w))
+const dateOf = (at: string) => {
+  const d = new Date(/^\d{4}-\d{2}$/.test(at) ? `${at}-01T12:00:00` : /^\d{4}-\d{2}-\d{2}$/.test(at) ? `${at}T12:00:00` : at)
+  return Number.isNaN(d.getTime()) ? 0 : d.getTime()
+}
+const when = (at: string) => {
+  const t = dateOf(at)
+  if (!t) return ''
+  return /^\d{4}-\d{2}$/.test(at) ? new Date(t).toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+}
+
+/** Text without markdown marks, for snippets. */
+export const plain = (text: string) => text.replace(/(^|\s)#{1,6}\s/g, '$1').replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim()
+
+/** The sentence that best shows why something matched. */
+function snippetFor(text: string, terms: string[]) {
+  const sentences = plain(text).split(/(?<=[.!?])\s/)
+  const best = sentences.map(s => ({ s, n: terms.filter(t => s.toLowerCase().includes(t)).length })).sort((a, b) => b.n - a.n)[0]
+  const text_ = (best?.n ? best.s : sentences[0]) ?? ''
+  return text_.length > 220 ? `${text_.slice(0, 217).trimEnd()}…` : text_
+}
+function highlight(text: string, terms: string[]): ReactNode {
+  if (!terms.length) return text
+  const pattern = new RegExp(`(${terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'gi')
+  return text.split(pattern).map((part, i) => i % 2 ? <mark key={i}>{part}</mark> : part)
+}
+
+const synonyms: Record<string, string[]> = { filter: ['rule'], rule: ['filter'] }
+export function rankSearch(items: SearchItem[], query: string, meanings?: number[]) {
+  const terms = [...new Set(words(query))]
+  const scored = items.flatMap((item, index): Match[] => {
+    const text = `${item.title} ${item.text}`.toLowerCase()
+    const keyword = terms.length ? terms.reduce((count, term) =>
+      count + (text.includes(term) ? 1 : synonyms[term]?.some(word => text.includes(word)) ? 0.75 : 0), 0) / terms.length : 0
+    const meaning = meanings?.[index] ?? 0
+    if (keyword < 0.75 && meaning < 0.55) return []
+    return [{ ...item, score: keyword + meaning * 0.5, snippet: snippetFor(item.text, terms) }]
+  })
+  return scored.sort((a, b) => b.score - a.score).slice(0, 12).sort((a, b) => dateOf(b.at) - dateOf(a.at))
+}
+
+/** Whether a message reads as a question about the project rather than a request for the AI. */
+/**
+ * Whether a message reads as a question about the project rather than a request for work. Questions go to the
+ * project's memory first (free, on this Mac); "Ask the AI instead" sends them on when memory doesn't cover it.
+ */
+export function looksLikeQuestion(text: string) {
+  const t = text.trim().toLowerCase()
+  // "Can you add…?" asks for work, even with a question mark.
+  if (/^(?:please\s+)?(?:can|could|would|will) you\s+(?:add|make|change|fix|build|create|update|remove|delete|write|run|rerun|try|implement|refactor|move|rename|chart|plot|graph)\b/.test(t)) return false
+  if (/^how about\b/.test(t)) return false
+  return /\?$/.test(t)
+    || /^(?:quick question|question)\b|no code changes?\b/.test(t)
+    || /^(?:did|have|has|had|what|what's|whats|when|why|which|where|who|was|were|is|are|do we|does|show me|find|remind me|tell me|summari[sz]e|recap)\b/.test(t)
+    || /^how (?:many|much|long|often|does|do|did|is|are|was|were|far)\b/.test(t)
+}
+
+/** Answers a question asked in the bottom bar from the project's saved history. */
+export function ProjectSearch({ query, items, open, close, escalate, escalateTo }: {
+  query: string; items: SearchItem[]; open: (ref: string) => void; close: () => void
+  /** Sends the question to the chosen AI instead, when memory doesn't answer it. */
+  escalate?: (question: string) => void; escalateTo?: string
+}) {
+  useLocalModel()
+  const ready = localModelReady()
+  const [results, setResults] = useState<{ query: string; matches: Match[]; byMeaning: boolean } | null>(null)
+  const [answer, setAnswer] = useState<{ query: string; text: string } | null>(null)
+  const q = query.trim()
+
+  useEffect(() => {
+    if (!q) { setResults(null); setAnswer(null); return }
+    setAnswer(null)
+    let live = true
+    const timer = window.setTimeout(async () => {
+      const fallback = rankSearch(items, q)
+      const byMeaning = ready === true && items.length > 0
+      setResults({ query: q, matches: fallback, byMeaning: false })
+      if (!byMeaning) return
+
+      const docs = items.map(item => `search_document: ${item.title}. ${item.text.slice(0, 1500)}`)
+      const vectors: number[][] = []
+      const [question] = await embedNow([`search_query: ${q}`]) ?? []
+      for (let i = 0; live && question && i < docs.length; i += 32) {
+        const batch = await embedNow(docs.slice(i, i + 32))
+        if (!batch) break
+        vectors.push(...batch)
+      }
+      if (!live || !question || vectors.length !== items.length) return
+      const matches = rankSearch(items, q, vectors.map(vector => similarity(question, vector)))
+      setResults({ query: q, matches, byMeaning: true })
+      if (!matches.length) return
+      const sources = matches.slice(0, 8).map(m => ({ title: m.title, date: when(m.at), text: `${m.status ? `${statusWords[m.status] ?? m.status}. ` : ''}${m.text}` }))
+      try {
+        // The same question over the same records gets the answer the local AI gave before, at once.
+        const cacheKey = JSON.stringify([q.toLowerCase(), sources.map(s => `${s.title}|${s.date}|${s.text.length}`)])
+        const answers = (() => { try { return JSON.parse(localStorage.getItem(ANSWERS) ?? '{}') as Record<string, string> } catch { return {} } })()
+        const text = answers[cacheKey] ?? await invoke<string>('local_answer', { question: q, sources })
+        if (!answers[cacheKey]) try {
+          const kept = Object.entries({ ...answers, [cacheKey]: text }).slice(-300)
+          localStorage.setItem(ANSWERS, JSON.stringify(Object.fromEntries(kept)))
+        } catch { /* optional */ }
+        const citations = [...text.matchAll(/\[(\d+)\]/g)].map(match => Number(match[1]))
+        if (live) setAnswer({ query: q, text: citations.length && citations.every(n => n >= 1 && n <= sources.length) ? text : '' })
+      } catch {
+        if (live) setAnswer({ query: q, text: '' })
+      }
+    }, 50)
+    return () => { live = false; window.clearTimeout(timer) }
+  }, [q, items, ready])
+
+  const terms = words(q)
+  const shown = results?.query === q ? results : null
+  const go = (match: Match) => { close(); open(match.ref) }
+  if (!q) return null
+  return <div className="project-search active">
+    <header className="search-asked"><SearchIcon size={15} aria-hidden="true" /><strong>{q}</strong>
+      <button type="button" className="icon-button" aria-label="Close the answer" title="Close (Esc)" onClick={close}><X size={14} /></button></header>
+    <section className="project-search-results" aria-live="polite">
+      {!shown && <p className="muted">Searching…</p>}
+      {shown && <>
+        {shown.byMeaning && shown.matches.length > 0 && !(answer?.query === q && !answer.text) && <div className="search-answer">
+          {answer?.query === q
+            ? <p>{answer.text.split(/(\[\d+\])/).map((part, i) => {
+              const n = /^\[(\d+)\]$/.exec(part)?.[1]
+              const match = n ? shown.matches[Number(n) - 1] : undefined
+              return match ? <button key={i} type="button" className="cite" title={match.title} onClick={() => go(match)}>{n}</button> : part
+            })}</p>
+            : <p className="muted">Reading what matched…</p>}
+        </div>}
+        {escalate && <div className="search-escalate">
+          <span>{!shown.matches.length || (answer?.query === q && !answer.text) ? 'The project’s memory doesn’t cover this.' : 'Answered from this project’s memory, on this Mac. No AI usage.'}</span>
+          <button type="button" className="button subtle" onClick={() => escalate(q)}>Ask {escalateTo ?? 'the AI'} instead</button>
+        </div>}
+        {!shown.matches.length && <p className="muted">No matching records in this project’s saved history.</p>}
+        <ol className="search-list">{shown.matches.map((match, i) => <li key={match.id}>
+          <button type="button" onClick={() => go(match)}>
+            <span className="search-n">{i + 1}</span>
+            <span className="search-main">
+              <span className="search-meta"><b className={`search-kind ${match.kind}`}>{kindWords[match.kind]}</b>
+                {match.status && <span className={`search-status status-${match.status}`}>{statusWords[match.status] ?? match.status}</span>}
+                <span className="search-when">{when(match.at)}</span></span>
+              <span className="search-title">{highlight(match.title, terms)}</span>
+              {match.snippet && <span className="search-snippet">{highlight(match.snippet, terms)}</span>}
+            </span>
+          </button>
+        </li>)}</ol>
+        {!shown.byMeaning && ready === false && <p className="muted small">Showing keyword matches. Start the local AI to search by meaning.</p>}
+
+      </>}
+    </section>
+  </div>
+}
+
+/** Item vectors, kept so checking a prompt only embeds the prompt itself. */
+const itemVectors = new Map<string, number[]>()
+const docText = (item: SearchItem) => `search_document: ${item.title}. ${item.text.slice(0, 1500)}`
+async function vectorsFor(items: SearchItem[]) {
+  const missing = items.filter(item => !itemVectors.has(docText(item)))
+  for (let i = 0; i < missing.length; i += 32) {
+    const batch = await embedNow(missing.slice(i, i + 32).map(docText))
+    if (!batch) return null
+    batch.forEach((vector, j) => itemVectors.set(docText(missing[i + j]), vector))
+  }
+  return items.map(item => itemVectors.get(docText(item))!)
+}
+
+export type Related = SearchItem & { score: number }
+const generic = new Set(['make', 'change', 'update', 'again', 'test', 'tests', 'backtest', 'check', 'build', 'version', 'project', 'please', 'should', 'could', 'would', 'into', 'more', 'less', 'before', 'after', 'then', 'them', 'there', 'their', 'just', 'like', 'also', 'some', 'only', 'quick', 'question', 'questions', 'code', 'changes', 'sentence', 'report', 'show', 'give', 'want', 'need', 'tell', 'explain'])
+export const topicWords = (text: string) => words(text).filter(w => w.length >= 4 && !generic.has(w)).map(w => w.length >= 6 ? w.slice(0, 5) : w)
+/**
+ * Saved work that looks like a prompt: what was tried before. Inside one project everything is similar in meaning,
+ * so a match needs a topic word in common with the record's title as well as a close meaning, or an unusually
+ * close meaning on its own (three spreads above the prompt's average).
+ */
+export async function relatedWork(items: SearchItem[], text: string, limit = 3): Promise<Related[]> {
+  if (localModelReady() !== true || !items.length || text.trim().length < 12) return []
+  const [question] = await embedNow([`search_query: ${text.trim().slice(0, 1000)}`]) ?? []
+  const vectors = question && await vectorsFor(items)
+  if (!question || !vectors) return []
+  const scores = vectors.map(vector => similarity(question, vector))
+  const mean = scores.reduce((a, b) => a + b, 0) / scores.length
+  const spread = Math.sqrt(scores.reduce((a, b) => a + (b - mean) ** 2, 0) / scores.length) || 1
+  const topics = topicWords(text).flatMap(w => [w, ...(synonyms[w] ?? [])])
+  return items.flatMap((item, i) => {
+    const title = topicWords(item.title)
+    const hits = topics.filter(t => title.some(w => w.startsWith(t) || t.startsWith(w))).length
+    const meaning = scores[i]
+    const keep = (hits > 0 && meaning >= 0.55) || (meaning >= 0.6 && meaning >= mean + 3 * spread)
+    return keep ? [{ ...item, score: meaning + 0.08 * hits }] : []
+  }).sort((a, b) => b.score - a.score).slice(0, limit)
+}
+export { statusWords as searchStatusWords, when as searchWhen }

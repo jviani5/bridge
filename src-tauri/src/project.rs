@@ -1,0 +1,238 @@
+//! Inspects and prepares a project folder so ThoughtWeb can track its versions with Git.
+use crate::agents::git;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ProjectGit {
+    /// The folder exists and is a directory.
+    pub exists: bool,
+    /// The folder is inside a Git repository.
+    pub repository: bool,
+    /// The current commit as `branch@short-sha`, or empty before the first commit.
+    pub head: String,
+}
+
+pub fn inspect(path: &Path) -> ProjectGit {
+    if !path.is_absolute() || !path.is_dir() {
+        return ProjectGit { exists: false, repository: false, head: String::new() };
+    }
+    let repository = git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok();
+    let head = match (git(path, &["rev-parse", "--short", "HEAD"]), git(path, &["rev-parse", "--abbrev-ref", "HEAD"])) {
+        (Ok(sha), Ok(branch)) => format!("{branch}@{sha}"),
+        _ => String::new(),
+    };
+    ProjectGit { exists: true, repository, head }
+}
+
+/// Starts a repository if needed and commits the folder as it is, so it becomes the first version.
+pub fn baseline(path: &Path) -> Result<ProjectGit, String> {
+    let state = inspect(path);
+    if !state.exists {
+        return Err("Choose a folder that exists on this Mac.".into());
+    }
+    if !state.repository {
+        git(path, &["init", "-q", "-b", "main"])?;
+    }
+    if state.head.is_empty() || !git(path, &["status", "--porcelain"])?.is_empty() {
+        git(path, &["add", "-A"])?;
+        let commit = ["commit", "-q", "--allow-empty", "-m", "Baseline for Bridge"];
+        git(path, &commit).or_else(|_| {
+            let mut named = vec!["-c", "user.name=ThoughtWeb", "-c", "user.email=thoughtweb@localhost"];
+            named.extend(commit);
+            git(path, &named)
+        })?;
+    }
+    Ok(inspect(path))
+}
+
+/// Where new projects go unless you choose otherwise: ~/Projects.
+pub fn default_parent() -> PathBuf {
+    dirs::home_dir().unwrap_or_default().join("Projects")
+}
+
+/// A folder name from a project name: "Study Planner" → "study-planner".
+pub fn folder_name(name: &str) -> String {
+    let slug: String = name.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let slug = slug.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    if slug.is_empty() { "project".into() } else { slug }
+}
+
+/// Makes a brand-new project folder with a README that says what it's for.
+pub fn create_folder(parent: &Path, name: &str, about: &str) -> Result<PathBuf, String> {
+    if !parent.is_absolute() {
+        return Err("Choose where to put the project.".into());
+    }
+    let dir = parent.join(folder_name(name));
+    if dir.exists() && std::fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_some() {
+        return Err(format!("{} already exists. Choose another name or location, or use that folder as an existing project.", dir.display()));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let about = about.trim();
+    let readme = format!("# {}\n\n{}\n", name.trim(), if about.is_empty() { "A new project. Describe what it should do here." } else { about });
+    std::fs::write(dir.join("README.md"), readme).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+#[tauri::command]
+pub fn project_default_parent() -> String {
+    default_parent().display().to_string()
+}
+
+#[tauri::command]
+pub async fn project_create_folder(parent: String, name: String, about: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || create_folder(Path::new(&parent), &name, &about).map(|d| d.display().to_string()))
+        .await.map_err(|e| e.to_string())?
+}
+
+// Both run git, so they stay off the main thread.
+#[tauri::command]
+pub async fn project_git(path: String) -> ProjectGit {
+    tauri::async_runtime::spawn_blocking(move || inspect(Path::new(&path))).await
+        .unwrap_or(ProjectGit { exists: false, repository: false, head: String::new() })
+}
+
+#[tauri::command]
+pub async fn project_baseline(path: String) -> Result<ProjectGit, String> {
+    tauri::async_runtime::spawn_blocking(move || baseline(Path::new(&path))).await.map_err(|e| e.to_string())?
+}
+
+/// One file a range of commits touched: `A` added, `M` changed, `D` removed, `R` renamed.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Change { pub status: String, pub path: String }
+
+/// The files changed between two commits, for a chapter's "what changed" line.
+pub fn changes(path: &Path, from: &str, to: &str) -> Result<Vec<Change>, String> {
+    let commit = |s: &str| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '^');
+    if !commit(from) || !commit(to) { return Err("Not a commit".into()) }
+    let out = git(path, &["diff", "--name-status", "--no-renames", from, to])?;
+    Ok(out.lines().filter_map(|line| {
+        let (status, file) = line.split_once('\t')?;
+        Some(Change { status: status.chars().next()?.to_string(), path: file.to_string() })
+    }).collect())
+}
+
+#[tauri::command]
+pub async fn project_changes(path: String, from: String, to: String) -> Result<Vec<Change>, String> {
+    tauri::async_runtime::spawn_blocking(move || changes(Path::new(&path), &from, &to)).await.map_err(|e| e.to_string())?
+}
+
+/// The project's GitHub repository as "owner/name" and its web address, when its origin is on GitHub.
+pub fn github_remote(path: &Path) -> Option<(String, String)> {
+    let url = git(path, &["remote", "get-url", "origin"]).ok()?;
+    let rest = url.trim().strip_prefix("https://github.com/").or_else(|| url.trim().strip_prefix("git@github.com:"))?;
+    let name = rest.trim_end_matches('/').trim_end_matches(".git").to_string();
+    if name.split('/').count() != 2 || name.chars().any(|c| !(c.is_ascii_alphanumeric() || "-_./".contains(c))) { return None }
+    Some((name.clone(), format!("https://github.com/{name}")))
+}
+
+#[derive(Serialize)]
+pub struct Remote { pub name: String, pub url: String }
+
+#[tauri::command]
+pub async fn project_remote(path: String) -> Option<Remote> {
+    tauri::async_runtime::spawn_blocking(move || github_remote(Path::new(&path)).map(|(name, url)| Remote { name, url })).await.ok().flatten()
+}
+
+/// A project's long-term history, docs/history/timeline.json, as the repository has it: GitHub's copy of the
+/// default branch when there is one (fetched at most every 10 minutes), else the local branch. The working folder
+/// isn't touched, so the history is the same one Claude Code and Codex sessions read from the repo.
+pub fn history(path: &Path) -> Option<(serde_json::Value, String)> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static FETCHED: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+    let file = "docs/history/timeline.json";
+    if crate::agents::has_github_remote(path) {
+        let due = { let list = FETCHED.lock().unwrap(); !list.iter().any(|(p, at)| p == path && at.elapsed() < Duration::from_secs(600)) };
+        if due && crate::agents::fetch_from_github(path).is_ok() {
+            let mut list = FETCHED.lock().unwrap();
+            list.retain(|(p, _)| p != path);
+            list.push((path.to_path_buf(), Instant::now()));
+        }
+    }
+    let refs = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master", "HEAD"];
+    refs.iter().find_map(|r| {
+        let text = git(path, &["show", &format!("{r}:{file}")]).ok()?;
+        if text.len() > 2_000_000 { return None }
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        value.get("timeline")?.as_array()?;
+        Some((value, r.trim_start_matches("refs/remotes/").to_string()))
+    })
+}
+
+#[derive(Serialize)]
+pub struct History { pub doc: serde_json::Value, pub source: String }
+
+#[tauri::command]
+pub async fn project_history(path: String) -> Option<History> {
+    tauri::async_runtime::spawn_blocking(move || history(Path::new(&path)).map(|(doc, source)| History { doc, source })).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn makes_a_plain_folder_its_first_version() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<h1>hi</h1>").unwrap();
+        let before = inspect(dir.path());
+        assert!(before.exists && !before.repository && before.head.is_empty());
+        let after = baseline(dir.path()).unwrap();
+        assert!(after.repository && after.head.starts_with("main@"), "{after:?}");
+        assert!(git(dir.path(), &["status", "--porcelain"]).unwrap().is_empty());
+        // Running again on a clean repository leaves it as it is.
+        assert_eq!(baseline(dir.path()).unwrap().head, after.head);
+        assert!(!inspect(Path::new("relative/path")).exists);
+    }
+
+    #[test]
+    fn creates_a_brand_new_project_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = create_folder(parent.path(), "Study Planner!", "Plans study sessions.").unwrap();
+        assert!(dir.ends_with("study-planner"));
+        assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), "# Study Planner!\n\nPlans study sessions.\n");
+        assert!(create_folder(parent.path(), "Study Planner", "").is_err(), "won't overwrite a folder with files");
+        assert_eq!(folder_name("  My  App 2 "), "my-app-2");
+    }
+
+    #[test]
+    fn lists_what_a_range_of_commits_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one").unwrap();
+        baseline(dir.path()).unwrap();
+        let from = git(dir.path(), &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "two").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "new").unwrap();
+        git(dir.path(), &["add", "-A"]).unwrap();
+        git(dir.path(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "change"]).unwrap();
+        let to = git(dir.path(), &["rev-parse", "HEAD"]).unwrap();
+        let list = changes(dir.path(), from.trim(), to.trim()).unwrap();
+        assert_eq!(list, vec![Change { status: "M".into(), path: "a.txt".into() }, Change { status: "A".into(), path: "b.txt".into() }]);
+        assert!(changes(dir.path(), "HEAD; rm", to.trim()).is_err());
+    }
+
+    #[test]
+    fn reads_a_github_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        baseline(dir.path()).unwrap();
+        assert!(github_remote(dir.path()).is_none());
+        git(dir.path(), &["remote", "add", "origin", "https://github.com/someone/thing.git"]).unwrap();
+        assert_eq!(github_remote(dir.path()), Some(("someone/thing".into(), "https://github.com/someone/thing".into())));
+    }
+
+    #[test]
+    fn reads_the_history_timeline_from_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        baseline(dir.path()).unwrap();
+        assert!(history(dir.path()).is_none());
+        std::fs::create_dir_all(dir.path().join("docs/history")).unwrap();
+        std::fs::write(dir.path().join("docs/history/timeline.json"), r#"{"timeline": [{"id": "a", "name": "First", "start": "2026-07", "status": "archived"}]}"#).unwrap();
+        assert!(history(dir.path()).is_none(), "only what's committed counts");
+        git(dir.path(), &["add", "-A"]).unwrap();
+        git(dir.path(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "history"]).unwrap();
+        let (doc, source) = history(dir.path()).unwrap();
+        assert_eq!(doc["timeline"][0]["name"], "First");
+        assert_eq!(source, "HEAD");
+    }
+}
