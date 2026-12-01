@@ -1,0 +1,32 @@
+name: Share Bridge feedback
+description: Report a bug, suggest an improvement, or tell us what worked.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying Bridge. Your feedback will be posted as a public GitHub issue.
+        Leave out credentials, private project data, and screenshots that contain either.
+  - type: dropdown
+    id: feedback-type
+    attributes:
+      label: What kind of feedback is this?
+      options:
+        - Something broke
+        - Something was hard to use
+        - Feature idea
+        - Something worked well
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Tell us about it
+      description: What were you trying to do, and what happened or would have helped?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Extra context
+      description: For bugs, include steps to reproduce and your Bridge and macOS versions if you know them.

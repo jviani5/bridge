@@ -2,6 +2,8 @@
 
 Bridge is a local-first macOS workspace for long-running projects with Claude Code and Codex. It remembers what changed, what you already tried, and the evidence behind a decision. Ask a question about the project, follow the citation to the original work, and carry the relevant context into your next prompt.
 
+> **Tried Bridge?** [Share feedback, report a bug, or suggest a feature →](https://github.com/jviani5/bridge/issues/new?template=feedback.yml)
+
 ## Where it helps
 
 | Use case | Example |
