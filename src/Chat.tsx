@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
-import { ArrowUpRight, ChevronDown, ChevronRight, CornerUpLeft, Ellipsis, FileDiff, GitBranch, History, Undo2 } from 'lucide-react'
+import { ArrowUpRight, ChevronDown, ChevronRight, CornerUpLeft, FileDiff, GitBranch, History, Undo2 } from 'lucide-react'
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { changeChips, promptLabel } from './Experiment'
-import { aiSummary, embedNow, similarity, useLocalModel, vectorOf } from './localModel'
+import { aiSummary, embedNow, similarity, useLocalModel, vectorOf, within } from './localModel'
 import { topicWords } from './Search'
 import { kindOf } from './RunEstimate'
 import { EraSection, type Era } from './Eras'
@@ -17,7 +17,7 @@ import type { Target } from './Composer'
  * becomes a checkpoint on the map, so the history reads top-down like a changelog.
  */
 export type Turn = { prompt: string; reply: string; speaker: string; commit?: string; at?: string; chapter?: string }
-export type Chapter = { id: string; at: string; node?: string; /** A history entry proposed for the repository, waiting for review. */ proposed?: { id: string; branch: string; url?: string }; /** The checkpoint fields last written, so later chapter changes update it once. */ synced?: string }
+export type Chapter = { id: string; at: string; node?: string; /** The component this part of the chat belongs to, filed when it was sent. */ component?: string; /** A history entry proposed for the repository, waiting for review. */ proposed?: { id: string; branch: string; url?: string }; /** The checkpoint fields last written, so later chapter changes update it once. */ synced?: string }
 export type Thread = {
   /** Also the run's identity: its work happens on branch draft/<id>. */
   id: string
@@ -130,8 +130,8 @@ export async function continuesChapter(prompt: string, group: { label: string; p
     if (mine === 'question') return closest >= 0.55
     if (closest >= 0.8) return true
     if (closest < 0.68) return false
-    try { return await invoke<boolean>('local_same_group', { label: group.label, prompts: prompts.map(gist), message: gist(text) }) }
-    catch { return closest >= 0.75 }
+    // A few seconds at most: sending never waits behind a long local-AI job.
+    return await within(invoke<boolean>('local_same_group', { label: group.label, prompts: prompts.map(gist), message: gist(text) }), 4000, closest >= 0.75)
   }
   if (mine === 'question') return true
   const mineWords = words(gist(text))
@@ -350,27 +350,6 @@ export function strategyGroups(entries: PromptChapterEntry[]) {
 /** One thing you can do with a part of the conversation, with a line saying what it does. */
 export type GroupAction = { label: string; detail: string; icon?: ReactNode; run?: () => void }
 
-/** The "⋯" menu at the end of a part of the conversation: each action says what it will do. */
-function GroupMenu({ actions }: { actions: GroupAction[] }) {
-  const [open, setOpen] = useState(false)
-  useEffect(() => {
-    if (!open) return
-    const close = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false) } }
-    window.addEventListener('keydown', close, true)
-    return () => window.removeEventListener('keydown', close, true)
-  }, [open])
-  if (!actions.length) return null
-  return <span className="group-menu">
-    <button type="button" className="group-menu-button" aria-haspopup="menu" aria-expanded={open} aria-label="More for this part of the chat" title="More" onClick={() => setOpen(v => !v)}><Ellipsis size={15} /></button>
-    {open && <><button type="button" className="model-shade" aria-label="Close" onClick={() => setOpen(false)} />
-      <div className="group-menu-list" role="menu">
-        {actions.map(action => <button key={action.label} type="button" role="menuitem" disabled={!action.run} onClick={() => { setOpen(false); action.run?.() }}>
-          <span className="group-menu-icon">{action.icon}</span>
-          <span><b>{action.label}</b><small>{action.detail}</small></span>
-        </button>)}
-      </div></>}
-  </span>
-}
 
 /** One part of the conversation, Claude Code style: a quiet divider with its topic, then the messages in full. */
 /** An earlier prompt and its reply, from any chat in the project. */
@@ -420,6 +399,7 @@ function outcome(reply: string) {
 /** Under a prompt: the earlier prompts like it, folded into one line; open, a summary of what came of them and each one raw. */
 function SimilarPrompts({ prompt, at, pool, startOpen, jump, renderPast }: { prompt: string; at?: string; pool: PastTurn[]; startOpen: boolean; jump: (anchor: string) => void; renderPast: (past: PastTurn) => ReactNode }) {
   const [open, setOpen] = useState(startOpen)
+  const [all, setAll] = useState(false)
   const matches = similarPrompts(prompt, at, pool)
   const summary = open && matches.length ? aiSummary(matches.map(m => `You: ${m.prompt.slice(0, 400)}\n${m.speaker}: ${m.reply.slice(-600)}`).join('\n\n')) : undefined
   if (!matches.length) return null
@@ -430,13 +410,19 @@ function SimilarPrompts({ prompt, at, pool, startOpen, jump, renderPast }: { pro
     </button>
     {open && <div className="similar-card">
       <p className="similar-summary">{summary ?? 'Summarizing what came of them…'}</p>
-      <ol>{matches.map((m, i) => <li key={i}>
-        <div className="similar-meta">{dayLabel(m.at)} · {m.speaker}
-          <button type="button" className="similar-go" onClick={() => jump(turnAnchor(m))}>Go to it <ArrowUpRight size={11} /></button></div>
-        <button type="button" className="similar-prompt" title="Go to this prompt in the chat" onClick={() => jump(turnAnchor(m))}>{m.prompt}</button>
-        <details><summary>{outcome(m.reply)} <span className="similar-more">Show the reply</span></summary>
-          <div className="similar-reply">{renderPast(m)}</div></details>
-      </li>)}</ol>
+      <ul>{matches.slice(0, all ? matches.length : 3).map((m, i) => <li key={i}>
+        <details>
+          <summary><span className="similar-prompt">{m.prompt}</span><small>{dayLabel(m.at)}</small></summary>
+          <div className="similar-reply">
+            <p className="similar-outcome">{outcome(m.reply)}</p>
+            <div className="similar-links">
+              <button type="button" onClick={() => jump(turnAnchor(m))}>Go to it in the chat <ArrowUpRight size={11} /></button>
+            </div>
+            <div className="similar-full">{renderPast(m)}</div>
+          </div>
+        </details>
+      </li>)}</ul>
+      {matches.length > 3 && !all && <button type="button" className="similar-all" onClick={() => setAll(true)}>Show {matches.length - 3} more</button>}
     </div>}
   </div>
 }
@@ -463,16 +449,17 @@ function DraftSync({ view }: { view: ChapterView }) {
       setNote(await invoke<string>(kind === 'push' ? 'push_draft' : 'merge_draft', { workspace: view.thread.workspace, project: view.thread.project, branch, allowed, label: view.label }))
     } catch (error) { setNote(String(error)) } finally { setBusy(''); load() }
   }
-  const where = state.protected ? 'Kept on this Mac (OI Levels stays local)'
-    : !state.remote ? 'Saved on this Mac (no GitHub repository linked)'
-    : state.merged ? `In ${state.main} on GitHub` : state.pushed ? 'On GitHub as a draft' : 'Only on this Mac'
+  // Plain words: where this work is now, and what each step does, without Git terms.
+  const where = state.protected || !state.remote ? 'saved on this Mac'
+    : state.merged ? 'in the main version on GitHub' : state.pushed ? 'backed up to GitHub' : 'saved on this Mac only'
   return <div className="draft-sync">
-    <span className={`draft-where${state.merged ? ' merged' : state.pushed ? ' pushed' : ''}`}><i aria-hidden="true" />{where}</span>
-    {state.remote && !state.protected && !state.merged && <>
-      {!state.pushed && <button type="button" className="button subtle" disabled={Boolean(busy)} onClick={() => void act('push', [])}>{busy === 'push' ? 'Pushing…' : 'Push to GitHub'}</button>}
-      <button type="button" className="button subtle" disabled={Boolean(busy)} title={`Merge this chat's work into ${state.main} on GitHub. Your project folder isn't touched.`}
-        onClick={() => void act('merge', [])}>{busy === 'merge' ? 'Adding…' : `Add to ${state.main}`}</button>
-    </>}
+    <span className="draft-where" title={state.protected ? 'OI Levels stays on this Mac.' : !state.remote ? 'This project has no GitHub repository linked.' : undefined}>{where}</span>
+    {state.remote && !state.protected && !state.merged && <span className="draft-actions">
+      {!state.pushed && <button type="button" className="draft-link" disabled={Boolean(busy)} title="Copies this chat's work to GitHub as a draft. The main version isn't changed."
+        onClick={() => void act('push', [])}>{busy === 'push' ? 'Backing up…' : 'Back up to GitHub'}</button>}
+      <button type="button" className="draft-link" disabled={Boolean(busy)} title={`Makes this the main version (${state.main}) on GitHub, the one other Macs and people get. Your project folder isn't touched.`}
+        onClick={() => void act('merge', [])}>{busy === 'merge' ? 'Updating main…' : 'Make it the main version'}</button>
+    </span>}
     {confirm && <div className="draft-confirm">
       <span>{state.flagged.join(', ')} {state.flagged.length === 1 ? 'looks' : 'look'} like data, which Bridge normally keeps off GitHub. Send {state.flagged.length === 1 ? 'it' : 'them'} anyway?</span>
       <button type="button" className="button subtle" onClick={() => void act(confirm, state.flagged)}>Yes, include {state.flagged.length === 1 ? 'it' : 'them'}</button>
@@ -498,19 +485,24 @@ function ConversationPart({ view, projectPath, renderReply, actions, footer, cur
       const before = i === 0 ? previousSpeaker : view.turns[i - 1].speaker
       return <Fragment key={i}>
         <div className={`bubble you${turn.speaker === 'Bridge' ? ' system' : ''}`} id={turnAnchor(turn)}>{turn.prompt}</div>
-        {turn.speaker !== 'Bridge' && <SimilarPrompts prompt={turn.prompt} at={turn.at} pool={pastTurns} startOpen={current && i === view.turns.length - 1} jump={jump} renderPast={renderPast} />}
+        {turn.speaker !== 'Bridge' && <SimilarPrompts prompt={turn.prompt} at={turn.at} pool={pastTurns} startOpen={false} jump={jump} renderPast={renderPast} />}
+        {/* While the AI works, its progress sits right under the prompt and the reply streams in below it. */}
+        {view.running && i === view.turns.length - 1 && footer}
         {turn.reply.trim() && <div className="bubble ai">{before !== turn.speaker && <span className="who">{turn.speaker}</span>}{renderReply(turn)}</div>}
       </Fragment>
     })}
-    {footer}
+    {!view.running && footer}
     {/* A chart the run saved but its reply doesn't show (for example when the reply was cut short) is shown here. */}
     {charts.length > 0 && last && <div className="bubble ai convo-chart">{renderReply({ ...last, reply: charts.map(path => `![${path.split('/').at(-1)}](${path})`).join('\n\n') })}</div>}
+    {/* One quiet line: what changed and where it's saved. Next steps show only while pointing at this part. */}
     {!view.running && last?.commit && <div className="convo-changed">
-      {!chartOnly && <div className="convo-changed-head"><span>Changed the code</span>{!!files?.length && <FileChip files={files} />}</div>}
-      {changed && !chartOnly && view.node?.attachments.map(file => <Asset key={file.id} workspace={view.thread.workspace} file={file} />)}
+      {!chartOnly && !!files?.length && <span className="change-files" title={files.map(f => f.path).join('\n')}>
+        Changed {files.slice(0, 2).map(f => f.path.split('/').at(-1)).join(', ')}{files.length > 2 ? ` +${files.length - 2}` : ''}</span>}
       <DraftSync view={view} />
     </div>}
-    {!view.running && <div className="convo-actions"><GroupMenu actions={actions} /></div>}
+    {changed && !chartOnly && view.node?.attachments.map(file => <Asset key={file.id} workspace={view.thread.workspace} file={file} />)}
+    {!view.running && actions.some(action => action.run) && <div className="convo-actions">{actions.filter(action => action.run).map(action =>
+      <button key={action.label} type="button" className="convo-action" title={action.detail} onClick={action.run}>{action.icon}{action.label}</button>)}</div>}
   </section>
 }
 
@@ -538,17 +530,13 @@ export function ChatHistory({ graph, entries, thread, focus, select, projectPath
         footer={entry.id === lastChapter ? current : undefined} />
   }
   // The conversation: every part in order, oldest first, newest at the bottom by the box.
-  const conversation = entries.filter((entry): entry is PromptChapterEntry => entry.kind === 'chapter')
+  // A part whose only message wasn't kept has nothing left to show, so it leaves no empty divider behind.
+  const conversation = entries.filter((entry): entry is PromptChapterEntry => entry.kind === 'chapter' && (entry.view.turns.length > 0 || entry.view.running))
     .sort((a, b) => (a.view.chapter.at ?? '').localeCompare(b.view.chapter.at ?? ''))
-  const actionsFor = (entry: PromptChapterEntry): GroupAction[] => {
-    const back = entry.id === lastChapter ? undefined : revert(entry)
-    const branch = tryFrom(entry)
-    return [
-      ...(branch ? [{ label: 'Try another way from here', detail: 'Starts a new chat from this point. What came after stays as it is.', icon: <GitBranch size={14} />, run: branch }] : []),
-      ...(back ? [{ label: 'Undo everything after this', detail: 'Puts the code back to how it was here, as a new step. Nothing is deleted.', icon: <Undo2 size={14} />, run: back }] : []),
-      ...(history?.(entry) ?? []),
-    ]
-  }
+  // Only actions that do something you can't do from the box: proposing a part for the repository's own history
+  // (projects that keep one). Going back is "bring back …" in the box; memory is saved on its own.
+  const actionsFor = (entry: PromptChapterEntry): GroupAction[] =>
+    (history?.(entry) ?? []).filter(action => /repository|pull request/i.test(action.label))
   const versionEntries = entries.filter(entry => entry.kind === 'version')
   const earlier = eras?.list.length || versionEntries.length
   const earlierOpen = Boolean(focus && versionEntries.some(e => e.id === focus)) || Boolean(eras?.list.some(era => eras.isOpen(era)))

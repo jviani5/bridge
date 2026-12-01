@@ -1,4 +1,4 @@
-import { ComponentHistory, ProjectOverview, componentItems, filedComponent, closestComponent, matchPromptComponent, makeProjectMap, mapMarkdown, unmapped, type ProjectMap, type OpenQuestion } from './Components'
+import { ComponentHistory, ProjectOverview, componentItems, fileNewRecords, sameComponent, filedComponent, closestComponent, matchPromptComponent, makeProjectMap, mapMarkdown, unmapped, type ProjectMap, type OpenQuestion } from './Components'
 import { keepByHand, shouldKeep, useRetention } from './retention'
 import { evidenceMarkdown, readMemory, savedThread, threadMarkdown, writeMemory } from './memoryFiles'
 import { ProjectsHome } from './ProjectsHome'
@@ -9,7 +9,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { listen } from '@tauri-apps/api/event'
 import { createRoot } from 'react-dom/client'
-import { BookOpen, BookPlus, ChevronDown, ChevronLeft, Ellipsis, Github, Menu, MessageSquare, Pin, Plus } from 'lucide-react'
+import { BookOpen, BookPlus, ChevronDown, ChevronLeft, Ellipsis, Github, Menu, Pin, Plus } from 'lucide-react'
 import { Toaster, toast } from 'sonner'
 import { parseReplay, ReplayDialog, ReplayReply, replayRule, replayTime, type ReplayResult, type ReplaySpec } from './BotReplay'
 import { ChatReply, visualMime, type VisualSource } from './ChatReply'
@@ -25,7 +25,8 @@ import { StartScreen } from './StartScreen'
 import { api, id, makeNode, type Graph, type KnowledgeNode, type Project, type Workspace } from './model'
 import { FormDialog, IconButton, type Form } from './ui'
 import { buildMemoryInstruction, projectContext, versionMemory, type MemoryEntry } from './projectMemory'
-import { embedNow, localModelReady, similarity, startLocalModel, useLocalModel } from './localModel'
+import { embedNow, localJob, localModelReady, similarity, startLocalModel, useLocalModel } from './localModel'
+import { LocalBusy } from './LocalSetup'
 import { BringBackCard, bringBackQuery } from './BringBack'
 import { ChatHistory, type GroupAction, GROUPING, chapterViews, continuesChapter, regroup, earlierVersions, loadActive, loadThreads, metricsIn, saveActive, saveThreads, threadNode, threadReplyKey, threadTurns, withoutSessionPrompt, type HistoryEntry, type Thread } from './Chat'
 import '@fontsource-variable/inter'
@@ -277,8 +278,22 @@ function App() {
   const workspaceThreads = graph ? Object.values(threads).filter(t => t.workspace === graph.id).sort((a, b) => a.created.localeCompare(b.created)) : []
   const components = [...(projectMap?.components ?? [])]
   for (const chat of workspaceThreads) {
-    if (chat.component && !components.some(part => part.id === chat.component?.id)) components.push({ ...chat.component, summary: '', items: [] })
+    if (chat.component && !components.some(part => part.id === chat.component?.id) && !(graph && sameComponent(chat.component.name, graph.name))) components.push({ ...chat.component, summary: '', items: [] })
   }
+  // A chat filed under a part that a refresh renamed ("Exam data" → "Exams Data") moves to the part it matches,
+  // instead of showing as an empty duplicate in the sidebar.
+  useEffect(() => {
+    if (!projectMap) return
+    const parts = projectMap.components
+    let moved = false
+    const next = { ...threadsRef.current }
+    for (const chat of Object.values(next)) {
+      if (chat.workspace !== graph?.id || !chat.component || parts.some(p => p.id === chat.component!.id)) continue
+      const match = parts.find(p => sameComponent(p.name, chat.component!.name))
+      if (match) { next[chat.id] = { ...chat, component: { id: match.id, name: match.name } }; moved = true }
+    }
+    if (moved) storeThreads(next)
+  }, [projectMap, graph?.id])
   const scopeKey = (workspaceId: string, part?: string | null) => part ? `${workspaceId}/component/${part}` : workspaceId
   function activate(workspaceId: string, threadId: string) {
     const key = scopeKey(workspaceId, threadsRef.current[threadId]?.component?.id)
@@ -290,7 +305,8 @@ function App() {
     return candidates.find(t => t.id === activeThreads[scopeKey(graph.id, part)]) ??
       candidates.filter(t => !t.from).sort((a, b) => a.created.localeCompare(b.created)).at(-1)
   }
-  const thread = threadFor(component)
+  // One shared line of code: every prompt goes to the project's one chat; components are views over its parts.
+  const thread = threadFor(null)
   const selectedPart = components.find(part => part.id === component)
   // Older saved choices: "codex", and "claude-opus"-style keys from before the catalogs, mean the newest of that kind.
   const modelOption = (key?: string) => options.find(option => option.key === key)
@@ -311,7 +327,7 @@ function App() {
   ].sort((a, b) => (a.at || '').localeCompare(b.at || '')) : []
   const [inferredChats, setInferredChats] = useState<Record<string, Record<string, string>>>({})
   const legacyChats = historyEntries.flatMap(entry => {
-    if (entry.kind !== 'chapter' || entry.view.thread.component) return []
+    if (entry.kind !== 'chapter' || entry.view.thread.component || entry.view.chapter.component) return []
     const { view } = entry
     const saved = view.thread.sessionPrompt && view.thread.promptChapter === entry.id ? view.turns.slice(0, -1) : view.turns
     if (!saved.length) return []
@@ -328,12 +344,12 @@ function App() {
     const workspaceId = graph.id
     let live = true
     void (async () => {
-      const heads = await embedNow(parts.map(part => `search_document: ${part.name}. ${part.summary}`))
+      const heads = await embedNow(parts.map(part => `search_document: ${part.name}. ${part.summary}`), 60000)
       if (!heads) return
       const assigned: Record<string, string> = {}
       for (let offset = 0; live && offset < chapters.length; offset += 24) {
         const batch = chapters.slice(offset, offset + 24)
-        const vectors = await embedNow(batch.map(item => `search_query: ${item.text}`))
+        const vectors = await embedNow(batch.map(item => `search_query: ${item.text}`), 60000)
         if (!vectors || !live) return
         for (const [index, item] of batch.entries()) {
           const part = closestComponent(parts, heads.map(head => similarity(vectors[index], head)))
@@ -344,17 +360,24 @@ function App() {
     })().catch(() => undefined)
     return () => { live = false }
   }, [graph?.id, localReady, legacyKey, partKey])
-  // Show older filed groups in the component while preserving their original threads and checkpoints.
-  const shownEntries = historyEntries.flatMap((entry): HistoryEntry[] => {
-    if (entry.kind === 'version') return !component && !thread?.from ? [entry] : []
-    if (entry.view.thread.id === thread?.id) return [entry]
-    if (!component || !graph || !projectMap || entry.view.thread.component || thread?.from) return []
+  // Which component a part of the chat belongs to: tagged when sent, else its old component chat, else where the
+  // local AI filed it. Untagged and unfiled parts are "General".
+  const chapterPart = (entry: HistoryEntry): string | null => {
+    if (entry.kind !== 'chapter') return null
     const record = `chat:${entry.id}`
-    const filed = filedComponent(projectMap, record) ?? inferredChats[graph.id]?.[record]
-    if (filed !== component) return []
+    const tagged = entry.view.chapter.component ?? entry.view.thread.component?.id
+    if (tagged && components.some(part => part.id === tagged)) return tagged
+    return (projectMap ? filedComponent(projectMap, record) || undefined : undefined) ?? (graph ? inferredChats[graph.id]?.[record] : undefined) ?? null
+  }
+  const shownEntries = historyEntries.flatMap((entry): HistoryEntry[] => {
+    if (thread?.from) return entry.kind === 'chapter' && entry.view.thread.id === thread.id ? [entry] : []
+    if (entry.kind === 'version') return !component ? [entry] : []
+    if (chapterPart(entry) !== (component ?? null)) return []
+    if (entry.view.thread.id === thread?.id) return [entry]
     const saved = entry.view.thread.sessionPrompt && entry.view.thread.promptChapter === entry.id ? entry.view.turns.slice(0, -1) : entry.view.turns
     return saved.length ? [{ ...entry, view: { ...entry.view, turns: saved, range: undefined, running: false } }] : []
   })
+  const generalParts = historyEntries.filter(entry => entry.kind === 'chapter' && entry.view.turns.length && chapterPart(entry) === null).length
 
   // The project's eras, from docs/history/timeline.json in its repository (GitHub's copy when there is one).
   const historyPath = graph?.projects.find(p => p.id === thread?.project)?.path ?? graph?.projects[0]?.path
@@ -536,6 +559,11 @@ function App() {
   }
 
   function openProgress(reference: string) {
+    if (reference.startsWith('file:')) {
+      const file = projectFiles?.files.find(f => `file:${f.path}` === reference)
+      if (file) setForm({ title: file.path, description: 'As it is in the code this chat works from.', preview: file.content, previewLabel: 'File', action: 'Done', submit: () => undefined })
+      return
+    }
     setOverviewVisible(false)
     setComponent(null)
     if (reference.startsWith('attachment:') && graph) {
@@ -688,7 +716,7 @@ function App() {
   }
   function goToEntry(entry: HistoryEntry) {
     setOverviewVisible(false)
-    setComponent(entry.kind === 'chapter' ? entry.view.thread.component?.id ?? null : null)
+    setComponent(chapterPart(entry))
     if (!graph) return
     if (entry.kind === 'chapter' && entry.view.thread.id !== thread?.id) activate(graph.id, entry.view.thread.id)
     select(entry.id)
@@ -743,9 +771,7 @@ function App() {
     const questionPart = question?.component ? components.find(part => part.id === question.component) : undefined
     const part = selectedPart ?? questionPart ?? (thread?.from ? undefined : await matchPromptComponent(projectMap, idea, related.map(item => item.id)))
     if (active.current !== g.id) return false
-    let original = (part ? threadFor(part.id, project) : thread) ?? {
-      ...makeThread(g, project, chosen), component: part ? { id: part.id, name: part.name } : undefined,
-    }
+    let original = thread ?? makeThread(g, project, chosen)
     const previous = original.sessionPrompt ? agentRun(g.id, original.id, threadReplyKey(original)) : undefined
     if (previous?.running) { toast.error('This chat already has a reply in progress.'); return false }
     // A finished reply that's kept (or still being judged, to be safe) joins the saved chat before the next message.
@@ -759,9 +785,10 @@ function App() {
     const last = t.chapters.at(-1)
     const lastTurns = last ? turns.filter(x => x.chapter === last.id) : []
     const lastView = last ? chapterViews(g, { ...t, turns }, turns).find(v => v.chapter.id === last.id) : undefined
-    const same = last ? await continuesChapter(idea, { label: lastView?.label ?? '', summary: lastView?.summary, prompts: lastTurns.map(x => x.prompt), system: lastTurns.every(x => x.speaker === 'Bridge') }) : false
+    // A prompt for another component starts its own part of the chat, so each part belongs to one component.
+    const same = last && (last.component ?? null) === (part?.id ?? null) ? await continuesChapter(idea, { label: lastView?.label ?? '', summary: lastView?.summary, prompts: lastTurns.map(x => x.prompt), system: lastTurns.every(x => x.speaker === 'Bridge') }) : false
     const at = new Date().toISOString()
-    const chapter = same && last ? last : { id: id(), at }
+    const chapter = same && last ? last : { id: id(), at, ...(part ? { component: part.id } : {}) }
     const next: Thread = { ...t, target: chosen, turns, prompt: idea, sessionPrompt: true, promptAt: at, promptChapter: chapter.id, chapters: same ? t.chapters : [...t.chapters, chapter], commit: lastCommit }
     try {
       const setup = currentSetup(g)
@@ -811,6 +838,7 @@ function App() {
       const instruction = buildMemoryInstruction(idea, [
         ...context,
         'If you measure results, print each as METRIC Name=value;unit;higher (or ;lower), reusing existing metric names.',
+        'Bridge commits your changes itself when you finish, so you do not need to commit, and do not mention commit, push or Git index-lock errors in your reply.',
         ...(wantsVisual(idea) ? [visualBrief] : []),
       ], recent)
       if (active.current !== g.id) return false
@@ -851,7 +879,7 @@ function App() {
   }
   const labelOf = (entry: HistoryEntry) => entry.kind === 'version' ? entry.node.title : entry.view.label
   /** Puts the code back to an earlier group's as a new step in the chat, so nothing after it is lost. */
-  async function revertTo(entry: HistoryEntry) {
+  async function revertTo(entry: HistoryEntry, files?: string[]) {
     const g = snapshot.current
     const sha = commitOf(entry)
     if (!g || !sha) return
@@ -870,19 +898,27 @@ function App() {
     }
     const { run, turns, commit: lastCommit } = settle(g, t)
     if (run?.running) { toast.error('Wait for the AI to finish first.'); return }
-    const toastId = toast.loading(`Reverting to “${label}”…`)
+    const some = Boolean(files?.length)
+    const toastId = toast.loading(some ? `Bringing back ${files!.length === 1 ? files![0] : `${files!.length} files`} from “${label}”…` : `Reverting to “${label}”…`)
     try {
-      const result = await invoke<{ commit: string; note: string }>('revert_to', { workspace: g.id, project: t.project, branch: `draft/${t.id}`, base: t.base ?? null, to: sha, label })
+      const result = some
+        ? await invoke<{ commit: string; note: string }>('restore_files', { workspace: g.id, project: t.project, branch: `draft/${t.id}`, base: t.base ?? null, from: sha, files, label })
+        : await invoke<{ commit: string; note: string }>('revert_to', { workspace: g.id, project: t.project, branch: `draft/${t.id}`, base: t.base ?? null, to: sha, label })
       const at = new Date().toISOString()
-      const chapter = { id: id(), at }
-      const turn = { prompt: `Revert to “${label}”`, reply: `Restored the code to how it was after “${label}” (${sha.slice(0, 7)}). Everything after it stays in the history above.${result.note ? ` ${result.note}` : ''}`,
+      // The step goes in the component the restored work belongs to (or the one open now), not in General.
+      const part = chapterPart(entry) ?? component ?? undefined
+      const chapter = { id: id(), at, ...(part ? { component: part } : {}) }
+      const turn = some
+        ? { prompt: `Bring back ${files!.join(', ')} from “${label}”`, reply: `Brought back ${files!.map(f => `\`${f}\``).join(', ')} as they were after “${label}” (${sha.slice(0, 7)}). Everything else stays as it is now, and the history above is kept.${result.note ? ` ${result.note}` : ''}`,
+          speaker: 'Bridge', commit: result.commit === lastCommit ? undefined : result.commit, at, chapter: chapter.id }
+        : { prompt: `Revert to “${label}”`, reply: `Restored the code to how it was after “${label}” (${sha.slice(0, 7)}). Everything after it stays in the history above.${result.note ? ` ${result.note}` : ''}`,
         speaker: 'Bridge', commit: result.commit === lastCommit ? undefined : result.commit, at, chapter: chapter.id }
       const latest = threadsRef.current[t.id] ?? t
       storeThreads({ ...threadsRef.current, [t.id]: { ...latest, turns: [...turns, turn], prompt: '', promptAt: undefined, promptChapter: undefined, chapters: [...latest.chapters, chapter], commit: result.commit } })
       if (t.prompt) localStorage.removeItem(threadReplyKey(t))
       setFocusState({ workspace: g.id, id: chapter.id })
       touch(g.id)
-      toast.success(`Reverted to “${label}”`, { id: toastId })
+      toast.success(some ? `Brought back ${files!.length === 1 ? files![0] : `${files!.length} files`} from “${label}”` : `Reverted to “${label}”`, { id: toastId })
     } catch (error) { toast.error(message(error), { id: toastId }) }
   }
   /** Starts a branch from the end of a group: the next message runs from that code, the current line stays. */
@@ -1076,8 +1112,8 @@ function App() {
     const chapter = entry.view.chapter
     const proposal = chapter.proposed
     const actions: GroupAction[] = []
-    if (entry.view.turns.some(turn => turn.reply.trim())) actions.push({ label: 'Save as a finding', icon: <BookPlus size={14} />, run: () => recordProgress(entry),
-      detail: 'Adds this result to the versions on the right, so search, the overview and future prompts use it.' })
+    if (entry.view.turns.some(turn => turn.reply.trim())) actions.push({ label: 'Save to memory', icon: <BookPlus size={14} />, run: () => recordProgress(entry),
+      detail: 'Keeps this result in the project’s memory, so search, the overview and later prompts can use it.' })
     if (proposal && eras.some(e => e.id === proposal.id)) actions.push({ label: 'In the repository’s history', icon: <Github size={14} />, detail: 'This was merged into docs/history in the project’s repository.' })
     else if (proposal?.url) actions.push({ label: 'Open the pull request', icon: <Github size={14} />, run: () => void openUrl(proposal.url!).catch(report),
       detail: 'This is waiting for your review on GitHub.' })
@@ -1263,7 +1299,7 @@ function App() {
     setMapping(workspaceId); setMapError('')
     try {
       const before = mapsRef.current[workspaceId]
-      const updated = await makeProjectMap(name, searchItems, before)
+      const updated = await localJob(`Rewriting the ${name} overview, components and open questions`, makeProjectMap(name, searchItems, before))
       const latest = mapsRef.current[workspaceId]
       const reviewed = latest?.questions?.filter(question => question.by === 'run') ?? []
       const reviewedIds = new Set(reviewed.map(question => question.id))
@@ -1276,6 +1312,23 @@ function App() {
     }
   }
   const ready = localModelReady()
+  // Small text files from the code the chat works from (exams.csv, planner.py…), so questions about the current
+  // data can be answered from memory too. Read on this Mac only; OI Levels and secret-looking files are skipped.
+  const [projectFiles, setProjectFiles] = useState<{ key: string; files: { path: string; content: string }[] }>()
+  const filesKey = graph && thread?.project ? `${graph.id}|${thread.project}|${thread.commit ?? thread.base ?? 'HEAD'}` : ''
+  useEffect(() => {
+    if (!filesKey || !searching || projectFiles?.key === filesKey) return
+    const [workspaceId, project, at] = filesKey.split('|')
+    let live = true
+    void invoke<{ path: string; content: string }[]>('project_text_files', { workspace: workspaceId, project, at: at === 'HEAD' ? null : at })
+      .then(files => { if (live) setProjectFiles({ key: filesKey, files }) }).catch(() => undefined)
+    return () => { live = false }
+  }, [filesKey, searching])
+  const fileItems: SearchItem[] = useMemo(() => projectFiles?.key === filesKey ? projectFiles.files.map(f => ({
+    id: `file:${f.path}`, kind: 'file' as const, title: f.path, at: new Date().toISOString().slice(0, 10), ref: `file:${f.path}`, text: f.content.slice(0, 4000),
+  })) : [], [projectFiles, filesKey])
+  // One stable list for answering: a new array each render made the search start over and the answer flash.
+  const answerItems = useMemo(() => [...searchItems, ...fileItems], [searchItems, fileItems])
   // Every earlier prompt and reply in this project, across its chats, for "asked something like this before".
   const pastTurns = useMemo(() => workspaceThreads.flatMap(t => savedThread(t).turns
     .filter(turn => turn.speaker !== 'Bridge').map(turn => ({ prompt: turn.prompt, reply: turn.reply, at: turn.at, speaker: turn.speaker, thread: t, turn }))), [threads, graph?.id])
@@ -1291,7 +1344,7 @@ function App() {
   }, [])
 
   // "Bring back …": earlier work with saved code, ranked against what was asked; shown as a card to confirm.
-  const [bringBack, setBringBack] = useState<{ query: string; options: { entry: HistoryEntry; title: string; at?: string; about: string }[]; pick: number; searching: boolean } | null>(null)
+  const [bringBack, setBringBack] = useState<{ query: string; options: { entry: HistoryEntry; title: string; at?: string; about: string; files?: string[] }[]; pick: number; searching: boolean } | null>(null)
   async function findBringBack(query: string) {
     setBringBack({ query, options: [], pick: 0, searching: true })
     const latest = [...historyEntries].reverse().find(e => e.kind === 'chapter')?.id
@@ -1303,7 +1356,15 @@ function App() {
     const vectors = await embedNow([`search_query: ${query}`, ...candidates.map(c => `search_document: ${c.title}. ${c.about.slice(0, 1500)}`)])
     const scored = candidates.map((c, i) => ({ c, score: keyword(`${c.title} ${c.about}`) * 0.5 + (vectors ? similarity(vectors[0], vectors[i + 1]) : 0) }))
       .sort((a, b) => b.score - a.score).slice(0, 4).filter(x => x.score > (vectors ? 0.5 : 0.2)).map(x => x.c)
-    setBringBack({ query, options: scored, pick: 0, searching: false })
+    // The files each one changed, so it can come back on its own without undoing later work elsewhere.
+    const path = graph?.projects.find(p => p.id === thread?.project)?.path ?? graph?.projects[0]?.path
+    const withFiles = await Promise.all(scored.map(async option => {
+      const sha = commitOf(option.entry)
+      const range = option.entry.kind === 'chapter' && option.entry.view.range ? option.entry.view.range : sha ? { from: `${sha}^`, to: sha } : undefined
+      const files = path && range ? await invoke<{ status: string; path: string }[]>('project_changes', { path, from: range.from, to: range.to }).catch(() => []) : []
+      return { ...option, files: [...new Set(files.map(f => f.path).filter(f => !f.startsWith('.bridge/')))] }
+    }))
+    setBringBack({ query, options: withFiles, pick: 0, searching: false })
   }
   const reviewedRuns = useRef(new Set<string>())
   useEffect(() => {
@@ -1328,14 +1389,33 @@ function App() {
   const refreshKey = JSON.stringify(searchItems.map(item => [item.id, item.at, item.title, item.text, item.status]))
   useEffect(() => {
     if (!graph || ready !== true || mapping || !memoryLoaded.current.has(graph.id) || !searchItems.length) return
-    const map = maps[graph.id]
+    const loaded = maps[graph.id]
+    // A component named after the project isn't a part of it: remove it, and its records are re-filed by meaning.
+    const named = loaded?.components.filter(part => sameComponent(part.name, graph.name)) ?? []
+    if (loaded && named.length) {
+      const ids = new Set(named.flatMap(part => part.items))
+      saveMap(graph.id, graph.name, { ...loaded, components: loaded.components.filter(part => !named.includes(part)), sources: loaded.sources.filter(id => !ids.has(id)) }, searchItems)
+      return
+    }
+    const map = loaded
     const reviewKey = (map?.questions ?? []).filter(question => question.by === 'run').map(question => question.id).join(',')
     const key = `${refreshKey}|${reviewKey}`
     if (attemptedRefresh.current.get(graph.id) === key) return
-    if (map?.questions && !unmapped(map, searchItems).length && !reviewKey && !attemptedRefresh.current.has(graph.id)) {
+    // New work is filed into the existing components right away by the fast matching model (seconds). The full rewrite
+    // (overview paragraph and questions, minutes on the 4b model) runs only with no map yet, after 15+ newly filed
+    // records, or when a run answered a question during this session. "Refresh overview" still runs it any time.
+    const fresh = map ? unmapped(map, searchItems).length : Infinity
+    const lastReview = attemptedRefresh.current.get(`${graph.id}|review`) ?? reviewKey
+    const rewrite = !map?.questions || (map.filedSinceRewrite ?? 0) + fresh >= 15 || reviewKey !== lastReview
+    if (!rewrite) {
       attemptedRefresh.current.set(graph.id, key)
+      if (fresh > 0 && map) {
+        const { id, name } = graph
+        void fileNewRecords(map, searchItems).then(next => { if (next && mapsRef.current[id] === map) saveMap(id, name, next, searchItems) })
+      }
       return
     }
+    attemptedRefresh.current.set(`${graph.id}|review`, reviewKey)
     const { id, name } = graph
     const timer = window.setTimeout(() => {
       attemptedRefresh.current.set(id, key)
@@ -1358,11 +1438,13 @@ function App() {
           <button type="button" className="project-head" title="Back to all projects" onClick={() => setBrowsing(true)}><ChevronLeft size={16} /><strong>{graph.name}</strong></button>
           <nav className="component-nav" aria-label="Project navigation">
             <button type="button" aria-pressed={!searching && overviewVisible} onClick={() => { setAsked(''); setOverviewVisible(true); setComponent(null); setSidebar(false) }}><BookOpen size={15} /><span>Overview</span></button>
-            <button type="button" aria-pressed={!searching && !overviewVisible && component === null} onClick={() => { setAsked(''); setOverviewVisible(false); setComponent(null); setSidebar(false) }}><MessageSquare size={15} /><span>Chat</span></button>
             {components.length > 0 && <div className="component-label">Components</div>}
             {components.map(item => <button key={item.id} type="button" className="component-link" aria-pressed={!searching && !overviewVisible && component === item.id} title={item.summary || `Open ${item.name} chat`}
               onClick={() => { setAsked(''); setOverviewVisible(false); setComponent(item.id); setSidebar(false) }}>
-              <MessageSquare size={14} aria-hidden="true" /><span>{item.name}</span><small>{projectMap ? componentItems(projectMap, item.id, searchItems).length : ''}</small></button>)}
+              <i aria-hidden="true" /><span>{item.name}</span><small>{projectMap ? componentItems(projectMap, item.id, searchItems).length : ''}</small></button>)}
+            {generalParts > 0 && <button type="button" className="component-link general" aria-pressed={!searching && !overviewVisible && component === null}
+              title="Parts of the chat that don't belong to one component" onClick={() => { setAsked(''); setOverviewVisible(false); setComponent(null); setSidebar(false) }}>
+              <i aria-hidden="true" /><span>General</span><small>{generalParts}</small></button>}
           </nav>
         </> : <>
           <button type="button" className="new-project" onClick={() => setStart({ step: 'new' })}><Plus size={16} /> New project</button>
@@ -1371,7 +1453,7 @@ function App() {
           <nav>{recentRows.map(sidebarRow)}</nav>
         </>}
       </div>
-      <div className="sidebar-foot"><UsageBars />
+      <div className="sidebar-foot"><LocalBusy /><UsageBars />
         {graph && !browsing && projectPath && (remote?.path === projectPath
           ? <button type="button" className="github-badge" title={`Connected to GitHub. Every finished run is backed up to ${remote.name}. Click to open it.`}
             onClick={() => void openUrl(remote.url).catch(report)}><Github size={14} /><span>{remote.name}</span><i /></button>
@@ -1407,7 +1489,7 @@ function App() {
         : graph ? <section className="bridge-chat" aria-label="Project chat">
           <div className="bridge-chat-body">
             <div className="chat-column">
-              {searching && <div className="bridge-chat-scroll"><ProjectSearch key={graph.id} query={asked} items={searchItems} close={() => setAsked('')}
+              {searching && <div className="bridge-chat-scroll"><ProjectSearch key={graph.id} query={asked} items={answerItems} close={() => setAsked('')}
                 open={reference => { setAsked(''); setComponent(null); setOverviewVisible(false); openProgress(reference) }}
                 escalateTo={target?.label} escalate={question => { if (!target) return; setAsked(''); setOverviewVisible(false); setComponent(null); void sendToThread(question, target) }} /></div>}
               {!searching && overviewVisible && <div className="bridge-chat-scroll">
@@ -1420,21 +1502,19 @@ function App() {
                   ask={question => setPrefill({ text: question.text, n: Date.now(), question, workspace: graph.id })} />
               </div>}
               {!searching && !overviewVisible && <div className="bridge-chat-scroll">
-                <ConversationScroll key={thread?.id ?? 'none'} followOnOpen>
+                {/* A fresh view per component, so the last view's scroll state doesn't carry over and make it jump. */}
+                <ConversationScroll key={`${thread?.id ?? 'none'}|${component ?? 'general'}`} followOnOpen>
                   {selectedPart && <section className="component-chat-heading">
                     <h2>{selectedPart.name}</h2>
-                    {projectMap?.components.some(part => part.id === selectedPart.id) && <details><summary>Component history</summary>
+                    {selectedPart.summary && <p className="component-summary">{selectedPart.summary}</p>}
+                    {projectMap?.components.some(part => part.id === selectedPart.id) && <details><summary>Everything filed here · {componentItems(projectMap, selectedPart.id, searchItems).length}</summary>
                       <ComponentHistory key={component} map={projectMap} component={selectedPart.id} items={searchItems}
                         move={(item, to) => saveMap(graph.id, graph.name, { ...projectMap, moves: { ...projectMap.moves, [item]: to } })}
                         open={openProgress} />
                     </details>}
-                    {workspaceThreads.filter(chat => chat.component?.id === selectedPart.id).length > 1 && <select aria-label="Choose component conversation" value={thread?.id ?? ''}
-                      onChange={event => activate(graph.id, event.target.value)}>
-                      {workspaceThreads.filter(chat => chat.component?.id === selectedPart.id).map(chat => <option key={chat.id} value={chat.id}>
-                        {(chat.turns[0]?.prompt ?? chat.prompt).trim().slice(0, 80) || 'New conversation'}
-                      </option>)}
-                    </select>}
+                    {!shownEntries.length && <p className="muted">Nothing asked about {selectedPart.name} yet. Ask below and it's filed here.</p>}
                   </section>}
+                  {!selectedPart && !component && <section className="component-chat-heading"><h2>General</h2><p className="component-summary">Parts of the chat that don't belong to one component.</p></section>}
                   {(shownEntries.length || thread?.from) ? <>
                     <ChatHistory graph={graph} entries={shownEntries} thread={thread} focus={focus} select={entryId => select(entryId === focus ? null : entryId)}
                       projectPath={graph.projects.find(p => p.id === thread?.project)?.path ?? graph.projects[0]?.path}
@@ -1447,7 +1527,7 @@ function App() {
                       current={thread?.prompt ? <><RunProgress graph={graph} node={threadNode(thread)} storageKey={threadReplyKey(thread)} />{retentionNote(thread)}</> : undefined}
                       branchedFrom={branchedFrom} history={historyAction} pastTurns={pastTurns}
                       bringBack={bringBack && <BringBackCard state={bringBack} choose={pick => setBringBack({ ...bringBack, pick })} cancel={() => setBringBack(null)}
-                        confirm={() => { const option = bringBack.options[bringBack.pick]; setBringBack(null); if (option) void revertTo(option.entry) }} />}
+                        confirm={whole => { const option = bringBack.options[bringBack.pick]; setBringBack(null); if (option) void revertTo(option.entry, whole ? undefined : option.files) }} />}
                       eras={!component && eras.length ? { list: eras, placement: placement.key === placementKey ? placement.map : {}, isOpen: eraIsOpen,
                         toggle: era => setEras({ [era.id]: !eraIsOpen(era) }), rules: historyDoc?.doc.current_strategy?.rules } : undefined} />
                     {!thread?.chapters.length && !thread?.from && <p className="chat-start-hint">Ask a question or describe a change below. It continues from <b>{startingPoint}</b>.</p>}

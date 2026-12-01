@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { Search as SearchIcon, X } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
-import { embedNow, localModelReady, similarity, useLocalModel } from './localModel'
+import { embedNow, localJobs, localModelReady, localWasBusy, similarity, useLocalModel } from './localModel'
 
 /**
  * Search across everything a project remembers: eras from its repository, chat groups, saved versions, notes,
@@ -10,7 +10,7 @@ import { embedNow, localModelReady, similarity, useLocalModel } from './localMod
  */
 export type SearchItem = {
   id: string
-  kind: 'era' | 'chat' | 'version' | 'note' | 'evidence'
+  kind: 'era' | 'chat' | 'version' | 'note' | 'evidence' | 'file'
   title: string
   at: string
   status?: string
@@ -21,7 +21,7 @@ export type SearchItem = {
 type Match = SearchItem & { score: number; snippet: string }
 const ANSWERS = 'bridge.search-answers.v1'
 
-const kindWords: Record<SearchItem['kind'], string> = { era: 'Era', chat: 'Chat', version: 'Version', note: 'Note', evidence: 'Evidence' }
+const kindWords: Record<SearchItem['kind'], string> = { era: 'Era', chat: 'Chat', version: 'Version', note: 'Note', evidence: 'Evidence', file: 'File' }
 const statusWords: Record<string, string> = { current: 'Current', kept: 'Kept', superseded: 'Replaced', rejected: 'Rejected', archived: 'Archived', info: 'Finding' }
 const stop = new Set(['the', 'and', 'did', 'we', 'have', 'has', 'what', 'was', 'were', 'with', 'for', 'that', 'this', 'how', 'are', 'any', 'try', 'tried', 'about', 'from', 'our', 'does', 'when'])
 const words = (text: string) => (text.toLowerCase().match(/[a-z0-9$.%+-]{3,}/g) ?? []).filter(w => !stop.has(w))
@@ -90,7 +90,7 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
   useLocalModel()
   const ready = localModelReady()
   const [results, setResults] = useState<{ query: string; matches: Match[]; byMeaning: boolean } | null>(null)
-  const [answer, setAnswer] = useState<{ query: string; text: string } | null>(null)
+  const [answer, setAnswer] = useState<{ query: string; text: string; cites?: Match[] } | null>(null)
   const q = query.trim()
 
   useEffect(() => {
@@ -100,8 +100,9 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
     const timer = window.setTimeout(async () => {
       const fallback = rankSearch(items, q)
       const byMeaning = ready === true && items.length > 0
-      setResults({ query: q, matches: fallback, byMeaning: false })
-      if (!byMeaning) return
+      // Keyword matches show only if the meaning-based ones take more than 1.5 s, so the list doesn't jump.
+      if (!byMeaning) { setResults({ query: q, matches: fallback, byMeaning: false }); return }
+      const keywordsLater = window.setTimeout(() => { if (live) setResults(current => current?.query === q ? current : { query: q, matches: fallback, byMeaning: false }) }, 1500)
 
       const docs = items.map(item => `search_document: ${item.title}. ${item.text.slice(0, 1500)}`)
       const vectors: number[][] = []
@@ -111,22 +112,32 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
         if (!batch) break
         vectors.push(...batch)
       }
-      if (!live || !question || vectors.length !== items.length) return
+      window.clearTimeout(keywordsLater)
+      if (!live) return
+      if (!question || vectors.length !== items.length) { setResults({ query: q, matches: fallback, byMeaning: false }); return }
       const matches = rankSearch(items, q, vectors.map(vector => similarity(question, vector)))
       setResults({ query: q, matches, byMeaning: true })
       if (!matches.length) return
-      const sources = matches.slice(0, 8).map(m => ({ title: m.title, date: when(m.at), text: `${m.status ? `${statusWords[m.status] ?? m.status}. ` : ''}${m.text}` }))
+      // The answer reads the most relevant records, not the newest, oldest first so a run of attempts reads in order.
+      // A question about history leaves out the project's files, which only show how things are now.
+      const history = /\b(?:try|tried|attempt\w*|did we|have we|before|history|changed?|last time|earlier|used to)\b/i.test(q)
+      const picked = [...matches].filter(m => !history || m.kind !== 'file').sort((a, b) => b.score - a.score).slice(0, 8)
+        .sort((a, b) => dateOf(a.at) - dateOf(b.at))
+      const sources = picked.map(m => ({ title: m.title, date: when(m.at), text: `${m.status ? `${statusWords[m.status] ?? m.status}. ` : ''}${m.text}` }))
       try {
         // The same question over the same records gets the answer the local AI gave before, at once.
         const cacheKey = JSON.stringify([q.toLowerCase(), sources.map(s => `${s.title}|${s.date}|${s.text.length}`)])
         const answers = (() => { try { return JSON.parse(localStorage.getItem(ANSWERS) ?? '{}') as Record<string, string> } catch { return {} } })()
-        const text = answers[cacheKey] ?? await invoke<string>('local_answer', { question: q, sources })
-        if (!answers[cacheKey]) try {
-          const kept = Object.entries({ ...answers, [cacheKey]: text }).slice(-300)
+        const raw = answers[cacheKey] ?? await invoke<string>('local_answer', { question: q, sources })
+        // The small model sometimes writes "[1, 3]" or cites a record that wasn't given. Keep the answer: split
+        // grouped citations, drop only numbers that don't exist, and show an uncited answer as plain text.
+        const text = raw.replace(/\[(\d+(?:\s*,\s*\d+)+)\]/g, (_, list: string) => list.split(',').map(n => `[${n.trim()}]`).join(''))
+          .replace(/\[(\d+)\]/g, (cite, n: string) => Number(n) >= 1 && Number(n) <= sources.length ? cite : '').trim()
+        if (text && !answers[cacheKey]) try {
+          const kept = Object.entries({ ...answers, [cacheKey]: raw }).slice(-300)
           localStorage.setItem(ANSWERS, JSON.stringify(Object.fromEntries(kept)))
         } catch { /* optional */ }
-        const citations = [...text.matchAll(/\[(\d+)\]/g)].map(match => Number(match[1]))
-        if (live) setAnswer({ query: q, text: citations.length && citations.every(n => n >= 1 && n <= sources.length) ? text : '' })
+        if (live) setAnswer({ query: q, text, cites: picked })
       } catch {
         if (live) setAnswer({ query: q, text: '' })
       }
@@ -148,13 +159,15 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
           {answer?.query === q
             ? <p>{answer.text.split(/(\[\d+\])/).map((part, i) => {
               const n = /^\[(\d+)\]$/.exec(part)?.[1]
-              const match = n ? shown.matches[Number(n) - 1] : undefined
+              const match = n ? (answer.cites ?? shown.matches)[Number(n) - 1] : undefined
               return match ? <button key={i} type="button" className="cite" title={match.title} onClick={() => go(match)}>{n}</button> : part
             })}</p>
             : <p className="muted">Reading what matched…</p>}
         </div>}
         {escalate && <div className="search-escalate">
-          <span>{!shown.matches.length || (answer?.query === q && !answer.text) ? 'The project’s memory doesn’t cover this.' : 'Answered from this project’s memory, on this Mac. No AI usage.'}</span>
+          <span>{!shown.matches.length || (answer?.query === q && !answer.text) ? 'The project’s memory doesn’t cover this.'
+            : !shown.byMeaning ? (localJobs().length || localWasBusy() ? 'The local AI is busy updating the overview, so these are keyword matches for now.' : 'The local AI is off, so these are keyword matches from the project’s memory.')
+            : answer?.query === q ? 'Answered from this project’s memory, on this Mac. No AI usage.' : 'Reading the project’s memory on this Mac…'}</span>
           <button type="button" className="button subtle" onClick={() => escalate(q)}>Ask {escalateTo ?? 'the AI'} instead</button>
         </div>}
         {!shown.matches.length && <p className="muted">No matching records in this project’s saved history.</p>}

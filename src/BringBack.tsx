@@ -18,7 +18,7 @@ export function bringBackQuery(text: string): string | undefined {
   return about.length >= 2 ? about : undefined
 }
 
-type Option = { title: string; at?: string; about: string }
+type Option = { title: string; at?: string; about: string; files?: string[] }
 const outcome = (text: string) => {
   const clean = text.replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/^METRIC .*$/gm, '').replace(/[#*`>]/g, '').replace(/\s+/g, ' ').trim()
   return clean.length > 220 ? `${clean.slice(0, 217).trimEnd()}…` : clean
@@ -27,7 +27,7 @@ const outcome = (text: string) => {
 /** In the chat: the best match for "bring back …", the other close ones, and one click to restore it. */
 export function BringBackCard({ state, choose, confirm, cancel }: {
   state: { query: string; options: Option[]; pick: number; searching: boolean }
-  choose: (index: number) => void; confirm: () => void; cancel: () => void
+  choose: (index: number) => void; confirm: (wholeProject: boolean) => void; cancel: () => void
 }) {
   const picked = state.options[state.pick]
   return <section className="bring-back" aria-label="Bring back earlier work">
@@ -45,9 +45,12 @@ export function BringBackCard({ state, choose, confirm, cancel }: {
           {state.options.map((option, i) => i === state.pick ? null :
             <button key={i} type="button" onClick={() => choose(i)}>{option.title}<small> · {dayLabel(option.at)}</small></button>)}
         </div>}
-        <p className="bring-back-note">The code goes back to how it was then, as a new step. Everything since stays in the chat, so you can come back.</p>
+        {picked.files?.length
+          ? <p className="bring-back-note">Brings back {picked.files.map(f => <code key={f}>{f}</code>)} as {picked.files.length === 1 ? 'it was' : 'they were'} then. Everything else stays as it is now, and this is a new step, so you can come back.</p>
+          : <p className="bring-back-note">The whole project goes back to how it was then, as a new step. Everything since stays in the chat, so you can come back.</p>}
         <div className="bring-back-actions">
-          <button type="button" className="button primary" onClick={confirm}><RotateCcw size={14} /> Bring it back</button>
+          <button type="button" className="button primary" onClick={() => confirm(!picked.files?.length)}><RotateCcw size={14} /> {picked.files?.length ? `Bring back ${picked.files.length === 1 ? picked.files[0] : `${picked.files.length} files`}` : 'Bring it back'}</button>
+          {Boolean(picked.files?.length) && <button type="button" className="button subtle" onClick={() => confirm(true)}>Whole project as it was</button>}
           <button type="button" className="button subtle" onClick={cancel}>Cancel</button>
         </div>
       </>}

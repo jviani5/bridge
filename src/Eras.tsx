@@ -93,7 +93,7 @@ export async function placeInEras(eras: Era[], items: { id: string; at?: string;
   }
   if (!ambiguous.length) return placed
   const eraTexts = eras.map(e => `${e.name}. ${e.summary ?? ''} ${e.carried_forward ?? ''}`)
-  const vectors = await embedNow([...eraTexts, ...ambiguous.map(a => a.text)])
+  const vectors = await embedNow([...eraTexts, ...ambiguous.map(a => a.text)], 60000)
   ambiguous.forEach((item, n) => {
     const width = (i: number) => Date.parse(ranges[i][1] === '9999-12-31' ? '2100-01-01' : ranges[i][1]) - Date.parse(ranges[i][0])
     const pick = vectors

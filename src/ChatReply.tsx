@@ -110,11 +110,14 @@ const chatUrlTransform = (url: string, key: string) =>
 
 /** METRIC lines are for Bridge, not for reading: they come out of the text and show as a row of results. */
 function splitMetrics(text: string) {
-  const metrics: { name: string; value: string; unit: string }[] = []
-  const rest = text.replace(/^\s*`?METRIC\s+([^=\n]+?)=(-?[\d.,]+)(?:;([^;\n`]*))?(?:;(?:higher|lower))?`?\s*$/gm, (_line, name: string, value: string, unit?: string) => {
-    metrics.push({ name: name.trim(), value, unit: (unit ?? '').trim() })
-    return ''
-  }).replace(/```[a-z]*\s*```/g, '').replace(/\n{3,}/g, '\n\n')
+  const metrics: { name: string; value: string; unit: string; label?: string }[] = []
+  // A short line right above a METRIC line ("Six exams") labels that number; it goes with the chip, not the text.
+  const rest = text.replace(/(?:^(?![ \t]*`?METRIC)[ \t]*([^\n`#*|]{1,40}?)[ \t]*\n)?^\s*`?METRIC\s+([^=\n]+?)=(-?[\d.,]+)(?:;([^;\n`]*))?(?:;(?:higher|lower))?`?\s*$/gm,
+    (_line, label: string | undefined, name: string, value: string, unit?: string) => {
+      const short = label && label.trim().split(/\s+/).length <= 5 && !/[.:!?]$/.test(label.trim()) ? label.trim() : undefined
+      metrics.push({ name: name.trim(), value, unit: (unit ?? '').trim(), label: short })
+      return short || !label ? '' : `${label}\n`
+    }).replace(/```[a-z]*\s*```/g, '').replace(/\n{3,}/g, '\n\n')
   return { metrics, rest }
 }
 
@@ -185,7 +188,7 @@ export const ChatReply = memo(function ChatReply({ workspace, draft, text, strea
     </div>
     {metrics.length > 0 && <div className="reply-metrics" aria-label="Measured results">
       <span>Measured</span>
-      {metrics.map(m => <b key={m.name}>{m.name} <em>{Number(m.value.replace(/,/g, '')).toLocaleString(undefined, { maximumFractionDigits: 2 })}{m.unit && !/^days?$/.test(m.unit) ? (m.unit === '%' ? '%' : ` ${m.unit}`) : ''}</em></b>)}
+      {metrics.map((m, i) => <b key={`${m.name}-${i}`}>{m.name}{m.label ? <span className="metric-label"> · {m.label}</span> : null} <em>{Number(m.value.replace(/,/g, '')).toLocaleString(undefined, { maximumFractionDigits: 2 })}{m.unit && !/^days?$/.test(m.unit) ? (m.unit === '%' ? '%' : ` ${m.unit}`) : ''}</em></b>)}
     </div>}
   </DraftContext.Provider>
 })

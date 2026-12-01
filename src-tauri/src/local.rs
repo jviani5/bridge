@@ -5,6 +5,20 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 const SERVER: &str = "http://127.0.0.1:11434";
+
+/// Requests to the local model left running by a Bridge that has since quit (their curl outlives the app). Ollama keeps
+/// working for them, so new requests queue behind work nobody is waiting for. Stopped once at startup.
+/// Unloads the writing model. Seen Dec 1: after requests were dropped mid-job, Ollama's scheduler kept every new
+/// request waiting until the writing model was unloaded; unloading fixed it at once (an embedding then took 0.2 s).
+#[tauri::command]
+pub async fn local_unstick() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| post("/api/generate", &json!({ "model": chat_model(), "keep_alive": 0 }), 10).map(|_| ()))
+        .await.map_err(|e| e.to_string())?
+}
+
+pub fn stop_leftovers() {
+    let _ = Command::new("/usr/bin/pkill").args(["-P", "1", "-f", "127.0.0.1:11434/api/"]).status();
+}
 /// The models Bridge uses, chosen on the start screen. The defaults are the ones the README recommends.
 static MODELS: std::sync::RwLock<(String, String)> = std::sync::RwLock::new((String::new(), String::new()));
 const DEFAULT_CHAT: &str = "qwen3:4b";
@@ -162,13 +176,13 @@ pub async fn local_version_name(project: String, title: String, about: String) -
 fn answer(question: &str, sources: &[(String, String, String)]) -> Result<String, String> {
     let list: String = sources.iter().take(8).enumerate()
         .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(700).collect::<String>())).collect();
-    let user = format!("Question: {}\n\nRecords from the project's history, newest first:\n{list}", question.chars().take(300).collect::<String>());
+    let user = format!("Question: {}\n\nRecords from the project's history, oldest first:\n{list}", question.chars().take(300).collect::<String>());
     let reply = post("/api/chat", &json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "properties": { "answer": { "type": "string" } }, "required": ["answer"] },
-        "options": { "temperature": 0, "num_predict": 220 },
+        "options": { "temperature": 0, "num_predict": 320 },
         "messages": [
-            { "role": "system", "content": "You answer questions about what has already been done in a project, using only the records given. Say directly whether it was tried, when, and what came of it, in two or three short sentences. Cite records as [1], [2]. If the records don't cover it, say it doesn't look like it was tried. Don't add advice. Reply as JSON {\"answer\": \"...\"}." },
+            { "role": "system", "content": "You answer questions about what has already been done in a project, using only the records given. Say directly whether it was tried, when, and what came of it. If several attempts are in the records, go through them in order, one short clause each with its result, then say where it stands now. At most four sentences. Cite records as [1], [2]. If the records don't cover it, say it doesn't look like it was tried. Don't add advice. Reply as JSON {\"answer\": \"...\"}." },
             { "role": "user", "content": user },
         ],
     }), 90)?;
@@ -187,9 +201,10 @@ pub struct ProjectMap { overview: String, components: Vec<MapComponent> }
 
 /// The project's shape from its saved history: a paragraph on what it is and where it stands, and the parts it
 /// breaks into, each with the records (by number) that shaped it. Component names in the paragraph become links.
-fn project_map(project: &str, sources: &[(String, String, String)]) -> Result<ProjectMap, String> {
-    let list: String = sources.iter().take(60).enumerate()
-        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(260).collect::<String>())).collect();
+fn project_map(project: &str, existing: &[String], sources: &[(String, String, String)]) -> Result<ProjectMap, String> {
+    // Kept short so the job takes a minute or so, not several: Ollama makes quick requests wait while it runs.
+    let list: String = sources.iter().take(30).enumerate()
+        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(200).collect::<String>())).collect();
     let reply = post("/api/chat", &json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "required": ["overview", "components"], "properties": {
@@ -197,10 +212,13 @@ fn project_map(project: &str, sources: &[(String, String, String)]) -> Result<Pr
                 "sentence": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } },
             "components": { "type": "array", "items": { "type": "object", "required": ["name", "summary", "records"], "properties": {
                 "name": { "type": "string" }, "summary": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } } } },
-        "options": { "temperature": 0, "num_predict": 900, "num_ctx": 8192 },
+        "options": { "temperature": 0, "num_predict": 700, "num_ctx": 6144 },
         "messages": [
-            { "role": "system", "content": "You map a software project from its saved history so someone returning after a week remembers it. Reply as JSON {\"components\": [{\"name\": \"...\", \"summary\": \"...\", \"records\": [1, 4]}], \"overview\": [{\"sentence\": \"...\", \"records\": [2]}]}. components: 3 to 6 parts the project is built from, each named in 1 to 3 plain English words with spaces and a capital first letter (like \"Order intake\", \"Price rules\", \"Dashboard\"), with a one-sentence summary of how it works now, and the numbers of every record about it. overview: 4 to 7 sentences that read as one paragraph: what the project is, how it works now, what was tried and replaced, and what is still open. Each sentence names the component it is about using that component's exact name, and lists the records it comes from. Say a change's direction exactly as the record does. Use only the records given." },
-            { "role": "user", "content": format!("Project: {project}\n\nRecords, newest first:\n{list}") },
+            { "role": "system", "content": "You map a software project from its saved history so someone returning after a week remembers it. Reply as JSON {\"components\": [{\"name\": \"...\", \"summary\": \"...\", \"records\": [1, 4]}], \"overview\": [{\"sentence\": \"...\", \"records\": [2]}]}. components: 3 to 6 parts the project is built from (never the project itself or its name), each named in 1 to 3 plain English words with spaces and a capital first letter (like \"Order intake\", \"Price rules\", \"Dashboard\"), with a one-sentence summary of how it works now, and the numbers of every record about it. overview: 4 to 7 sentences that read as one paragraph: what the project is, how it works now, what was tried and replaced, and what is still open. Each sentence names the component it is about using that component's exact name, and lists the records it comes from. Say a change's direction exactly as the record does. Use only the records given." },
+            { "role": "user", "content": if existing.is_empty() { format!("Project: {project}\n\nRecords, newest first:\n{list}") } else {
+                // Components stay put across refreshes: the reader learns them once, and their chats and hand moves hang on them.
+                format!("Project: {project}\n\nThe project's components already are: {}. Keep every one, with exactly these names, and file the records into them. Add a new component only if several records fit none of them, and at most one.\n\nRecords, newest first:\n{list}", existing.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "))
+            } },
         ],
     }), 240)?;
     let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
@@ -209,7 +227,7 @@ fn project_map(project: &str, sources: &[(String, String, String)]) -> Result<Pr
     #[derive(serde::Deserialize)]
     struct Raw { overview: Vec<Sentence>, components: Vec<MapComponent> }
     let raw: Raw = serde_json::from_str(content).map_err(|e| format!("The local model's map wasn't readable: {e}"))?;
-    let n = sources.len().min(60);
+    let n = sources.len().min(30);
     // Citations come from each sentence's records, so they never depend on the model writing [n] itself.
     let overview = raw.overview.iter().filter(|s| !s.sentence.trim().is_empty()).map(|s| {
         let mut seen = Vec::new();
@@ -235,8 +253,8 @@ pub struct Question { question: String, component: String, status: String, answe
 /// What's still open in the project: earlier open questions checked against the records (answered or still open),
 /// plus new ones the records raise, at most four open in all.
 fn open_questions(project: &str, overview: &str, components: &[String], previous: &[String], reviewed: &[String], sources: &[(String, String, String)]) -> Result<Vec<Question>, String> {
-    let list: String = sources.iter().take(40).enumerate()
-        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(240).collect::<String>())).collect();
+    let list: String = sources.iter().take(24).enumerate()
+        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(200).collect::<String>())).collect();
     let earlier = if previous.is_empty() { "none".to_string() } else { previous.iter().map(|q| format!("- {q}")).collect::<Vec<_>>().join("\n") };
     let reviewed = reviewed.iter().take(12).map(|q| format!("- {}", q.chars().take(220).collect::<String>())).collect::<Vec<_>>().join("\n");
     let reply = post("/api/chat", &json!({
@@ -245,7 +263,7 @@ fn open_questions(project: &str, overview: &str, components: &[String], previous
             "required": ["question", "component", "status", "answer", "records"], "properties": {
                 "question": { "type": "string" }, "component": { "type": "string" }, "status": { "type": "string", "enum": ["open", "answered"] },
                 "answer": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } } } },
-        "options": { "temperature": 0, "num_predict": 700, "num_ctx": 8192 },
+        "options": { "temperature": 0, "num_predict": 500, "num_ctx": 6144 },
         "messages": [
             { "role": "system", "content": "You keep a short list of what is still open in a software project, so someone returning to it knows what to do next. Reply as JSON {\"questions\": [{\"question\": \"...\", \"component\": \"...\", \"status\": \"open\", \"answer\": \"\", \"records\": [2]}]}. First go through the earlier open questions: if a record answers one, keep its exact wording, set status answered, give the answer in one sentence and the record numbers; otherwise keep it open with its exact wording. Do not repeat or rephrase a question already reviewed. Then add new open questions, starting from what the overview says is still open, then results not yet checked, ideas not yet tested and problems noted in the records, so that 3 are open. An open question names one specific decision or test still to be done in this project, which a future run could settle with a result: whether a change helps, whether to keep or drop a rule, whether a number holds up on more data. Never ask how something works, what something is, or what its status is. Each question is one short, specific sentence ending in a question mark. component is the name of the component it is about, from the list, or empty. Use only the records given." },
             { "role": "user", "content": format!("Project: {project}\nOverview: {}\nComponents: {}\n\nEarlier open questions:\n{earlier}\n\nAlready reviewed:\n{reviewed}\n\nRecords, newest first:\n{list}", overview.chars().take(1500).collect::<String>(), components.join(", ")) },
@@ -255,7 +273,7 @@ fn open_questions(project: &str, overview: &str, components: &[String], previous
     #[derive(serde::Deserialize)]
     struct Raw { questions: Vec<Question> }
     let raw: Raw = serde_json::from_str(content).map_err(|e| format!("The local model's questions weren't readable: {e}"))?;
-    let n = sources.len().min(40);
+    let n = sources.len().min(24);
     let mut open = 0;
     Ok(raw.questions.into_iter().filter_map(|mut q| {
         q.question = q.question.trim().to_string();
@@ -277,8 +295,9 @@ pub async fn local_open_questions(project: String, overview: String, components:
 }
 
 #[tauri::command]
-pub async fn local_project_map(project: String, sources: Vec<Source>) -> Result<ProjectMap, String> {
-    tauri::async_runtime::spawn_blocking(move || project_map(&project, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
+pub async fn local_project_map(project: String, existing: Option<Vec<String>>, sources: Vec<Source>) -> Result<ProjectMap, String> {
+    let existing = existing.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || project_map(&project, &existing, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
         .await.map_err(|e| e.to_string())?
 }
 
@@ -397,12 +416,12 @@ mod tests {
         let s = super::summary("You: Add one full rest day each week.\nAI: Added a weekly rest day. METRIC Rest days=2;days;higher").unwrap();
         assert!(s.split_whitespace().count() <= 30, "{s}");
         eprintln!("summary: {s}");
-        let a = super::answer("did we try caching the calendar import?", &[("Calendar cache dropped".into(), "Nov 25".into(), "Dropped the cache because it showed stale dates after imports.".into())]).unwrap();
+        let a = super::answer("did we try a volume filter?", &[("Volume rule dropped".into(), "Nov 25".into(), "Dropped the volume rule: 80 trades, $0.17 per trade, win rate fell.".into())]).unwrap();
         assert!(a.contains("[1]"), "{a}");
         let n = super::version_name("Study Planner", "Planner v3", "One full rest day a week and a 1-hour review the day before each exam.").unwrap();
         assert!(!n.to_lowercase().contains("v3"), "{n}");
         assert!(!super::affects_project("push it to gcloud and restart the streamer", "Deployed revision 42; the streamer restarted.", false).unwrap());
-        assert!(super::affects_project("Benchmark the calendar import", "Import took 44 ms versus 37 ms on the earlier version.", false).unwrap());
+        assert!(super::affects_project("Backtest the side rule on Sep-Nov", "39 trades, $0.44/trade vs v2.2 $0.37.", false).unwrap());
         let srcs: Vec<(String, String, String)> = [
             ("Version: Weekly rest day", "Nov 28", "Current. One full rest day each week; schedule keeps 2 rest days."),
             ("Evidence: Exam review session", "Nov 27", "Kept. A 1-hour review the day before every exam. Grades check later."),
@@ -410,7 +429,11 @@ mod tests {
             ("Chat: Calendar import", "Nov 24", "Read exam dates from a .ics calendar file into the schedule."),
             ("Note: Sidebar redesign", "Nov 22", "Planner interface: moved week view into the sidebar, dark theme."),
         ].iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
-        let m = super::project_map("Study Planner", &srcs).unwrap();
+        let m = super::project_map("Study Planner", &[], &srcs).unwrap();
+        let kept = super::project_map("Study Planner", &["Rest days".into(), "Study hours cap".into(), "Calendar import".into(), "Interface".into()], &srcs).unwrap();
+        let names: Vec<&str> = kept.components.iter().map(|c| c.name.as_str()).collect();
+        eprintln!("kept: {names:?}");
+        assert!(["Rest days", "Study hours cap", "Calendar import"].iter().all(|n| names.contains(n)), "{names:?}");
         let qs = super::open_questions("Study Planner", "A planner that schedules study blocks before exams. Still open: whether the 1-hour review before each exam helps grades.", &["Study hours cap".into(), "Calendar import".into()],
             &[], &[], &srcs).unwrap();
         eprintln!("{qs:#?}");

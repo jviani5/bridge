@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { ArrowRight, CircleHelp, RefreshCw, X } from 'lucide-react'
+import { ArrowRight, ChevronRight, CircleHelp, RefreshCw, X } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { embedNow, similarity } from './localModel'
 import { plain, type SearchItem } from './Search'
@@ -19,42 +19,67 @@ export type ProjectMap = {
   components: ProjectComponent[]
   /** Items moved by hand: item id → component id, or '' for none. */
   moves: Record<string, string>
+  /** Records filed by meaning since the last full rewrite; the overview is rewritten after enough of them. */
+  filedSinceRewrite?: number
   /** What's still open, and what was answered (by a record the local AI found, or ticked off by you). */
   questions?: OpenQuestion[]
 }
 export type OpenQuestion = { id: string; text: string; component?: string; status: 'open' | 'answered'; answer?: string; ref?: string; by?: 'ai' | 'you' | 'run'; at: string }
 
+/** Whether two component names mean the same part: "Exam data" and "Exams Data", "Study hours" and "Study hours calculator". */
+export function sameComponent(a: string, b: string) {
+  const words = (s: string) => new Set(s.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 1).map(w => w.replace(/(?:ies)$/, 'y').replace(/(?<=[a-z]{3})s$/, '')))
+  const x = words(a), y = words(b)
+  if (!x.size || !y.size) return false
+  const shared = [...x].filter(w => y.has(w)).length
+  return shared / Math.min(x.size, y.size) >= 0.99 || shared / new Set([...x, ...y]).size >= 0.5
+}
 const slug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'part'
 const dateOf = (at: string) => { const t = new Date(/^\d{4}-\d{2}$/.test(at) ? `${at}-01T12:00:00` : at).getTime(); return Number.isNaN(t) ? 0 : t }
 const day = (at: string) => { const t = dateOf(at); return t ? new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '' }
 const newestFirst = (a: SearchItem, b: SearchItem) => dateOf(b.at) - dateOf(a.at)
-const kindWords: Record<SearchItem['kind'], string> = { era: 'Era', chat: 'Chat', version: 'Version', note: 'Note', evidence: 'Evidence' }
+const kindWords: Record<SearchItem['kind'], string> = { era: 'Era', chat: 'Chat', version: 'Version', note: 'Note', evidence: 'Evidence', file: 'File' }
 const statusWords: Record<string, string> = { current: 'Current', kept: 'Kept', superseded: 'Replaced', rejected: 'Ruled out', archived: 'Archived', info: 'Finding' }
 
 /** Asks the local AI to map the project. Earlier hand moves carry over. */
 export async function makeProjectMap(project: string, items: SearchItem[], previous?: ProjectMap): Promise<ProjectMap> {
   const sources = [...items].sort(newestFirst).slice(0, 60)
   const reply = await invoke<{ overview: string; components: { name: string; summary: string; records: number[] }[] }>('local_project_map', {
-    project, sources: sources.map(item => ({ title: `${kindWords[item.kind]}: ${item.title}`, date: day(item.at), text: `${item.status ? `${statusWords[item.status] ?? item.status}. ` : ''}${item.text}` })),
+    project, existing: previous?.components.map(c => c.name) ?? [], sources: sources.map(item => ({ title: `${kindWords[item.kind]}: ${item.title}`, date: day(item.at), text: `${item.status ? `${statusWords[item.status] ?? item.status}. ` : ''}${item.text}` })),
   })
   const seen = new Set<string>()
   const components = reply.components.flatMap(c => {
-    const id = slug(c.name)
+    // A part that was already there keeps its id, so its chats and hand moves stay with it after a refresh.
+    const earlier = previous?.components.find(p => !seen.has(p.id) && (p.id === slug(c.name) || sameComponent(p.name, c.name)))
+    const id = earlier?.id ?? slug(c.name)
     if (seen.has(id)) return []
     seen.add(id)
     return [{ id, name: c.name, summary: c.summary.trim(), items: c.records.map(n => sources[n - 1]?.id).filter((x): x is string => Boolean(x)) }]
   })
+  // A component named after the project itself isn't a part of it ("Study planner" in the Study Planner): drop it,
+  // and its records join the closest real component below.
+  for (let i = components.length - 1; i >= 0; i--) if (sameComponent(components[i].name, project)) { seen.delete(components[i].id); components.splice(i, 1) }
   // The model files only the clearest records; the rest join the component they're closest to in meaning.
   const filed = new Set(components.flatMap(c => c.items))
   const rest = items.filter(item => !filed.has(item.id))
   const vectors = rest.length && components.length ? await embedNow([
     ...components.map(c => `search_query: ${c.name}. ${c.summary}`),
-    ...rest.map(item => `search_document: ${item.title}. ${item.text.slice(0, 800)}`)]) : null
+    ...rest.map(item => `search_document: ${item.title}. ${item.text.slice(0, 800)}`)], 120000) : null
   if (vectors) rest.forEach((item, i) => {
     const scores = components.map((_, c) => similarity(vectors[c], vectors[components.length + i]))
     const best = scores.indexOf(Math.max(...scores))
     if (scores[best] >= 0.6) components[best].items.push(item.id)
   })
+  // A component the model left out this time stays, with what was filed in it, so a refresh never removes a part.
+  // Earlier components come first, in their order; anything new goes after them.
+  const known = new Set(items.map(item => item.id))
+  for (const part of previous?.components ?? []) {
+    if (seen.has(part.id) || sameComponent(part.name, project)) continue
+    seen.add(part.id)
+    components.push({ ...part, items: part.items.filter(id => known.has(id)) })
+  }
+  const order = new Map((previous?.components ?? []).map((part, i) => [part.id, i]))
+  components.sort((a, b) => (order.get(a.id) ?? 1000) - (order.get(b.id) ?? 1000))
   const moves = Object.fromEntries(Object.entries(previous?.moves ?? {}).filter(([, to]) => to === '' || seen.has(to)))
   const map: ProjectMap = { at: new Date().toISOString(), sources: [...sources.map(item => item.id), ...rest.map(item => item.id)], overview: reply.overview.trim(), components, moves }
   map.questions = await checkQuestions(project, map, sources, previous?.questions ?? []).catch(() => previous?.questions ?? [])
@@ -96,6 +121,25 @@ async function checkQuestions(project: string, map: ProjectMap, sources: SearchI
   const remaining = next.filter(q => q.status === 'open')
   return [[...remaining.filter(q => openIds.has(q.id)), ...remaining.filter(q => !openIds.has(q.id))].slice(0, 6),
     next.filter(q => q.status === 'answered'), settled].flat()
+}
+
+/**
+ * Files records the map hasn't seen into its existing components by meaning: seconds on the small matching model,
+ * instead of minutes rewriting the whole map. Records that fit no component closely enough stay unfiled.
+ */
+export async function fileNewRecords(map: ProjectMap, items: SearchItem[]): Promise<ProjectMap | null> {
+  const fresh = unmapped(map, items)
+  if (!fresh.length || !map.components.length) return null
+  const vectors = await embedNow([...map.components.map(c => `search_query: ${c.name}. ${c.summary}`),
+    ...fresh.map(item => `search_document: ${item.title}. ${item.text.slice(0, 800)}`)], 30000)
+  if (!vectors) return null
+  const components = map.components.map(c => ({ ...c, items: [...c.items] }))
+  fresh.forEach((item, i) => {
+    const scores = components.map((_, c) => similarity(vectors[c], vectors[components.length + i]))
+    const best = scores.indexOf(Math.max(...scores))
+    if (scores[best] >= 0.55) components[best].items.push(item.id)
+  })
+  return { ...map, components, sources: [...map.sources, ...fresh.map(item => item.id)], filedSinceRewrite: (map.filedSinceRewrite ?? 0) + fresh.length }
 }
 
 /** Adds or updates the open questions on an existing map, without rewriting its overview. */
@@ -183,24 +227,32 @@ function Linked({ map, items, openComponent, open }: { map: ProjectMap; items: S
   })}</p>
 }
 
-/** What was saved since the last visit, newest first, as one line of links. */
+/** What was saved since the last visit: one line that opens into the list, newest first, each title once. */
 function SinceLastVisit({ since, items, open }: { since: string; items: SearchItem[]; open: (ref: string) => void }) {
   const [hidden, setHidden] = useState(false)
+  const [expanded, setExpanded] = useState(false)
   const after = dateOf(since)
-  const fresh = items.filter(item => !/^\d{4}-\d{2}$/.test(item.at) && dateOf(item.at) > after).sort(newestFirst)
+  const seenTitles = new Set<string>()
+  const fresh = items.filter(item => item.kind !== 'file' && !/^\d{4}-\d{2}$/.test(item.at) && dateOf(item.at) > after).sort(newestFirst)
+    .filter(item => { const key = item.title.trim().toLowerCase(); if (seenTitles.has(key)) return false; seenTitles.add(key); return true })
   if (hidden || !fresh.length) return null
-  const counts = (['version', 'evidence', 'chat', 'note', 'era'] as const).flatMap(kind => {
-    const n = fresh.filter(item => item.kind === kind).length
-    const word = { version: 'version', evidence: 'finding', chat: 'chat', note: 'note', era: 'era' }[kind]
-    return n ? [`${n} ${word}${n > 1 ? 's' : ''}`] : []
-  })
-  return <div className="since-visit">
-    <span className="since-when">Since {day(since)}</span>
-    <span className="since-counts">{counts.join(' · ')}</span>
-    <span className="since-items">{fresh.slice(0, 3).map(item => <button key={item.id} type="button" onClick={() => open(item.ref)}>{item.title}</button>)}
-      {fresh.length > 3 && <small>+{fresh.length - 3} more</small>}</span>
-    <button type="button" className="icon-button" aria-label="Hide" title="Hide" onClick={() => setHidden(true)}><X size={13} /></button>
-  </div>
+  return <section className={`since-visit${expanded ? ' open' : ''}`}>
+    <header>
+      <button type="button" className="since-toggle" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
+        <ChevronRight size={14} aria-hidden="true" />
+        <span className="since-when">New since {day(since)}</span>
+        <span className="since-counts">{fresh.length} {fresh.length === 1 ? 'change' : 'changes'}</span>
+      </button>
+      <button type="button" className="icon-button" aria-label="Hide" title="Hide" onClick={() => setHidden(true)}><X size={13} /></button>
+    </header>
+    {expanded && <ul>{fresh.map(item => <li key={item.id}>
+      <button type="button" onClick={() => open(item.ref)}>
+        <span className="since-kind">{kindWords[item.kind]}</span>
+        <span className="since-title">{item.title}</span>
+        <small>{day(item.at)}</small>
+      </button>
+    </li>)}</ul>}
+  </section>
 }
 
 function Questions({ map, items, openComponent, open, ask }: {

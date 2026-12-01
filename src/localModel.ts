@@ -100,8 +100,10 @@ let vectorsLoading = false
 export function startLocalModel() {
   if (!vectorsLoading) { vectorsLoading = true; loadVectors() }
   if (ready !== null) return
+  // Ollama installed but not running (after a restart, say): start it, so memory answers don't quietly fall back.
+  const check = () => invoke<boolean>('local_model_ready').catch(() => false)
   void invoke('local_set_models', chosenModels()).catch(() => undefined)
-    .then(() => invoke<boolean>('local_model_ready')).catch(() => false).then(ok => {
+    .then(check).then(async ok => ok || (await invoke<boolean>('local_start').catch(() => false) && await check())).then(ok => {
     ready = Boolean(ok)
     if (ok) { void drainLabels(); scheduleEmbed() } else { labelQueue.length = 0; summaryQueue.length = 0; nameQueue.length = 0; embedQueue.clear() }
     changed()
@@ -145,16 +147,52 @@ export function aiSummary(text: string): string | undefined {
 }
 
 /** Vectors for these texts right now, for filing a new prompt into a chapter; null without the local model. */
-export async function embedNow(texts: string[]): Promise<number[][] | null> {
+/** Resolves to the fallback if the work takes longer than ms; the work still finishes (and caches) in the background. */
+export function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise(resolve => {
+    const timer = window.setTimeout(() => { timedOut = true; changed(); resolve(fallback) }, ms)
+    work.then(value => { window.clearTimeout(timer); resolve(value) }, () => { window.clearTimeout(timer); resolve(fallback) })
+  })
+}
+/** Set when a quick step gave up waiting, so screens can say the local AI was busy. */
+let timedOut = false
+export function localWasBusy() { return timedOut }
+
+/**
+ * Long local-AI jobs (overview, open questions) running now, with when they started. While one runs, Ollama makes
+ * quick requests wait, so the sidebar shows it and quick steps don't wait on it.
+ */
+const jobs = new Map<number, { label: string; started: number }>()
+let jobId = 0
+let lastUnstick = 0
+export function localJob<T>(label: string, work: Promise<T>): Promise<T> {
+  const id = ++jobId
+  jobs.set(id, { label, started: Date.now() })
+  changed()
+  return work.finally(() => { jobs.delete(id); if (!jobs.size) timedOut = false; changed() })
+}
+export const localJobs = () => [...jobs.values()]
+
+/**
+ * Vectors for these texts, or null when the local model can't give them within ms (default 5 s). Sending a prompt,
+ * searching and "asked before" use this, so they never stall behind a long job; they fall back to keywords instead.
+ */
+export async function embedNow(texts: string[], ms = 5000): Promise<number[][] | null> {
   if (!ready || !texts.length) return null
   await vectorsReady
   const missing = texts.filter(text => !vectors.has(keyOf(text)))
   if (missing.length) {
-    try {
-      const result = await invoke<number[][]>('local_embed', { texts: missing })
+    const fetched = invoke<number[][]>('local_embed', { texts: missing }).then(result => {
       missing.forEach((text, i) => { if (result[i]) vectors.set(keyOf(text), result[i]) })
       saveVectorsSoon()
-    } catch { return null }
+      return true
+    }).catch(() => false)
+    if (!(await within(fetched, ms, false))) {
+      // No long job of ours is running, yet a quick request is stuck: Ollama is wedged. Unloading the writing model
+      // clears it; at most once a minute.
+      if (!jobs.size && Date.now() - lastUnstick > 60000) { lastUnstick = Date.now(); void invoke('local_unstick').catch(() => undefined) }
+      return null
+    }
   }
   const all = texts.map(text => vectors.get(keyOf(text)))
   return all.every(Boolean) ? all as number[][] : null

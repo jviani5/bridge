@@ -117,6 +117,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(agents::Runs::default())
         .setup(|app| {
+            local::stop_leftovers();
             let handle = app.handle().clone();
             let watcher = thoughtweb::root().and_then(|path| {
                 Store::open(path.clone())?;
@@ -168,6 +169,7 @@ fn main() {
             local::local_pull,
             local::local_answer,
             local::local_project_map,
+            local::local_unstick,
             local::local_open_questions,
             models::ai_models,
             publish::draft_state,
@@ -192,6 +194,7 @@ fn main() {
             agents::draft_image,
             agents::agent_stop,
             agents::revert_to,
+            agents::restore_files,
             preview::version_preview,
             preview::bot_replay,
             preview::draft_visual_preview,

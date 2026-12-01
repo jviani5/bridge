@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { Check, Cpu, Download, LoaderCircle, Play } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { chooseModels, chosenModels, restartLocalModel } from './localModel'
+import { chooseModels, chosenModels, localJobs, restartLocalModel, useLocalModel } from './localModel'
 
 /**
  * The local AI that labels, groups, names and judges what to keep, set up from the start screen:
@@ -62,4 +62,24 @@ export function LocalSetup() {
     </button>)}
     {error && <p className="local-error" role="alert">{error}</p>}
   </section>
+}
+
+/** A line in the sidebar while the local AI is on a long job, so a slow search or answer isn't a mystery. */
+export function LocalBusy() {
+  useLocalModel()
+  const jobs = localJobs()
+  const [, tick] = useState(0)
+  useEffect(() => {
+    if (!jobs.length) return
+    const timer = window.setInterval(() => tick(n => n + 1), 1000)
+    return () => window.clearInterval(timer)
+  }, [jobs.length])
+  if (!jobs.length) return null
+  const job = jobs[0]
+  const seconds = Math.round((Date.now() - job.started) / 1000)
+  return <div className="local-busy" role="status" title="Quick steps don't wait for this: search and sending carry on, using keywords until it's done.">
+    <span className="local-busy-head"><LoaderCircle size={12} className="spin" aria-hidden="true" /><b>Local AI is working</b>
+      <small>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</small></span>
+    <span className="local-busy-task">{job.label}{jobs.length > 1 ? ` (+${jobs.length - 1} more)` : ''}</span>
+  </div>
 }

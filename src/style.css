@@ -1767,14 +1767,20 @@ button.decision-card:hover, .decision-card-open:hover { border-color: rgba(255, 
 .model-menu { max-height: min(70vh, 560px); overflow-y: auto; }
 
 /* Since you were last here, and open questions, on the overview. */
-.since-visit { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: -4px 0 18px; padding: 8px 10px 8px 12px; border-radius: 10px; background: var(--accent-soft); font-size: 12.5px; color: var(--text-2); }
+.since-visit { margin: -4px 0 18px; border-radius: 10px; background: var(--accent-soft); font-size: 12.5px; color: var(--text-2); }
+.since-visit header { display: flex; align-items: center; padding: 2px 6px 2px 4px; }
+.since-toggle { flex: 1; display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 6px; text-align: left; color: var(--text-2); }
+.since-toggle svg { flex: none; color: var(--muted); transition: transform .12s; }
+.since-visit.open .since-toggle svg { transform: rotate(90deg); }
 .since-when { font-weight: 650; color: var(--text); }
 .since-counts { color: var(--muted); }
-.since-items { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
-.since-items button { max-width: 220px; padding: 0; border: 0; background: none; color: var(--accent-text); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; font-size: 12.5px; }
-.since-items button:hover { text-decoration: underline; }
-.since-items small { color: var(--muted); }
-.since-visit .icon-button { width: 22px; height: 22px; margin-left: auto; }
+.since-visit .icon-button { width: 24px; height: 24px; }
+.since-visit ul { margin: 0; padding: 0 8px 8px; list-style: none; display: grid; gap: 1px; }
+.since-visit li button { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 6px 8px; border-radius: 7px; text-align: left; color: var(--text); }
+.since-visit li button:hover { background: rgba(255, 255, 255, .06); }
+.since-kind { flex: none; width: 56px; font-size: 11px; color: var(--muted); }
+.since-title { flex: 1; min-width: 0; line-height: 1.4; overflow-wrap: anywhere; }
+.since-visit li small { flex: none; color: var(--muted); font-size: 11px; }
 .open-questions { margin: 30px 0 26px; padding: 16px 18px 12px; border-radius: 14px; background: color-mix(in srgb, var(--accent) 6%, var(--panel)); border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line)); }
 .open-questions header { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--accent-text); }
 .open-questions h3 { margin: 0; font-size: 14px; font-weight: 650; color: var(--text); }
@@ -1923,3 +1929,63 @@ button.similar-prompt:hover { color: var(--accent-text); text-decoration: underl
 .component-chat-heading h2 { margin: 0; font-size: 22px; }
 .component-chat-heading summary { cursor: pointer; color: var(--muted); }
 .component-chat-heading select { max-width: 100%; width: fit-content; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); padding: 5px; }
+.bring-back-note code { margin: 0 3px; font: 11.5px var(--mono); padding: 1px 5px; border-radius: 5px; background: var(--raised-2); color: var(--text); }
+.local-busy { display: grid; gap: 3px; margin: 0 0 10px; padding: 8px 10px; border-radius: 8px; background: var(--raised); font-size: 11.5px; color: var(--text-2); }
+.local-busy-head { display: flex; align-items: center; gap: 7px; }
+.local-busy-head b { flex: 1; font-weight: 600; color: var(--text); }
+.local-busy-head small { color: var(--muted); font-variant-numeric: tabular-nums; }
+.local-busy-head svg { color: var(--accent); }
+.local-busy-task { padding-left: 19px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+
+/* Quieter "asked before": a summary, then one line per earlier prompt that opens in place. */
+.similar-card { padding: 10px 12px 8px; background: transparent; border-color: var(--line); }
+.similar-summary { font-size: 13px; color: var(--text-2); margin: 0 0 6px; }
+.similar-card ul { margin: 0; padding: 0; list-style: none; display: grid; }
+.similar-card li { padding: 0; border-top: 1px solid var(--line); }
+.similar-card details { margin: 0; }
+.similar-card details > summary { display: flex; align-items: baseline; gap: 10px; padding: 7px 2px; cursor: pointer; list-style: none; color: var(--text-2); }
+.similar-card details[open] > summary { display: flex; }
+.similar-card details > summary:hover .similar-prompt { color: var(--text); }
+.similar-card .similar-prompt { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 500; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.similar-card details[open] .similar-prompt { white-space: normal; color: var(--text); }
+.similar-card details > summary small { flex: none; font-size: 11px; color: var(--faint); }
+.similar-card .similar-reply { padding: 0 2px 10px; max-height: none; }
+.similar-outcome { margin: 0 0 6px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.similar-links button { display: inline-flex; align-items: center; gap: 3px; padding: 0; font-size: 12px; color: var(--accent-text); }
+.similar-links button:hover { text-decoration: underline; }
+.similar-full { margin-top: 8px; max-height: 360px; overflow-y: auto; }
+.similar-all { margin-top: 4px; padding: 4px 2px; font-size: 12px; color: var(--muted); }
+.similar-all:hover { color: var(--text); }
+/* Actions on a part of the chat: labelled, visible on hover, no menu. */
+.convo-actions { gap: 4px; margin-top: -12px; }
+.convo-action { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border-radius: 7px; color: var(--muted); font-size: 12px; }
+.convo-action:hover { color: var(--text); background: var(--hover); }
+.convo-action svg { width: 13px; height: 13px; }
+/* Where the work is, in plain words, with link-style next steps. */
+.convo-changed { background: transparent; padding: 2px 0; gap: 4px; }
+.convo-changed-head { color: var(--muted); }
+.convo-changed-head > span { font-weight: 500; color: var(--muted); }
+.draft-sync { gap: 4px 14px; }
+.draft-where { margin-right: 0; font-size: 12px; }
+.draft-actions { display: inline-flex; gap: 14px; }
+.draft-link { padding: 0; font-size: 12px; color: var(--accent-text); }
+.draft-link:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
+.draft-link:disabled { color: var(--muted); }
+
+/* The change line: one quiet line; next steps appear only while pointing at this part of the chat. */
+.convo-changed { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 0; padding: 0; font-size: 12px; color: var(--faint); }
+.change-files { color: var(--muted); font-weight: 400; }
+.change-files + .draft-sync::before { content: '·'; margin: 0 6px; color: var(--faint); }
+.draft-sync { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+.draft-where { font-size: 12px; color: var(--faint); }
+.draft-where i { display: none; }
+.draft-actions { gap: 12px; opacity: 0; transition: opacity .12s; }
+.draft-link { color: var(--muted); }
+.draft-link:hover:not(:disabled) { color: var(--text); }
+.convo-part:hover .draft-actions, .convo-part:focus-within .draft-actions { opacity: 1; }
+.convo-part.current .convo-actions { opacity: 0; }
+.convo-part:hover .convo-actions, .convo-part:focus-within .convo-actions { opacity: 1; }
+.convo-action { color: var(--faint); }
+.reply-metrics .metric-label { font-weight: 400; color: var(--muted); }
+/* Only Bridge moves the chat: the browser's own scroll anchoring fought it as lines loaded in. */
+.bridge-chat-scroll { overflow-anchor: none; }

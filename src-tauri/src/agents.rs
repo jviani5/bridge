@@ -759,6 +759,62 @@ pub fn revert_tree(project: &Path, root: &Path, branch: &str, base: Option<&str>
 #[derive(Serialize)]
 pub struct Reverted { commit: String, note: String }
 
+/// Brings back only some files as they were at an earlier commit, as a new step: the rest of the project stays as it
+/// is now. A file that didn't exist then is removed. Used for "bring back what we tried about …" inside a component.
+pub fn restore_files_tree(project: &Path, root: &Path, branch: &str, base: Option<&str>, from: &str, files: &[String], message: &str) -> Result<(String, String), String> {
+    if from.is_empty() || from.len() > 64 || !from.chars().all(|c| c.is_ascii_hexdigit()) { return Err("That isn't a version Bridge can go back to.".into()) }
+    if files.is_empty() || files.len() > 200 { return Err("No files to bring back.".into()) }
+    for f in files {
+        if f.starts_with('/') || f.starts_with('-') || f.split('/').any(|p| p == ".." || p == ".git") { return Err(format!("{f} isn't a project file.")) }
+    }
+    let tree = worktree(project, root, branch, base)?;
+    if !git(&tree, &["status", "--porcelain"])?.is_empty() {
+        return Err("The conversation's working copy has uncommitted changes. Wait for the AI to finish first.".into());
+    }
+    let target = git(&tree, &["rev-parse", "--verify", "--quiet", &format!("{from}^{{commit}}")])
+        .or_else(|_| fetch_from_github(&tree).and_then(|_| git(&tree, &["rev-parse", "--verify", "--quiet", &format!("{from}^{{commit}}")])))
+        .map_err(|_| format!("Version {from} isn't on this Mac or on GitHub."))?;
+    let target = target.trim();
+    for f in files {
+        if git(&tree, &["cat-file", "-e", &format!("{target}:{f}")]).is_ok() {
+            git(&tree, &["checkout", target, "--", f])?;
+        } else if tree.join(f).exists() {
+            git(&tree, &["rm", "-q", "--", f])?;
+        }
+    }
+    let mut note = String::new();
+    if git(&tree, &["diff", "--cached", "--name-only", "HEAD"])?.is_empty() {
+        note.push_str("Those files already matched that version.");
+    } else {
+        git(&tree, &["commit", "-q", "-m", message])
+            .or_else(|_| git(&tree, &["-c", "user.name=Bridge", "-c", "user.email=bridge@localhost", "commit", "-q", "-m", message]))?;
+    }
+    let head = git(&tree, &["rev-parse", "HEAD"])?;
+    match backup(&tree, branch) {
+        Ok(true) => if release(&tree).is_ok() { note.push_str(" Saved to GitHub.") },
+        Ok(false) => {}
+        Err(e) => note.push_str(&format!(" Not sent to GitHub: {e}")),
+    }
+    Ok((head, note.trim().to_string()))
+}
+
+/// Brings back some files of a conversation's code from an earlier part, keeping the rest as it is.
+#[tauri::command]
+pub async fn restore_files(workspace: String, project: String, branch: String, base: Option<String>, from: String, files: Vec<String>, label: String) -> Result<Reverted, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !branch.starts_with("draft/") { return Err("Only conversation branches can be changed here.".to_string()) }
+        let data = thoughtweb::root().map_err(|e| e.to_string())?;
+        let store = Store::open(data).map_err(|e| e.to_string())?;
+        let graph = store.load(&workspace).map_err(|e| e.to_string())?;
+        let linked = graph.projects.iter().find(|p| p.id == project).ok_or("Link the project to this workspace first.")?;
+        let folder = store.workspace_folder(&workspace).map_err(|e| e.to_string())?;
+        let project_dir = thoughtweb::paths::local_path(&folder, linked);
+        let label: String = label.chars().take(80).collect();
+        let (commit, note) = restore_files_tree(&project_dir, &worktrees_root(&workspace)?, &branch, base.as_deref(), &from, &files, &format!("Bring back from: {label}"))?;
+        Ok(Reverted { commit, note })
+    }).await.map_err(|e| e.to_string())?
+}
+
 /// Reverts a conversation's code to an earlier chapter or version.
 #[tauri::command]
 pub async fn revert_to(workspace: String, project: String, branch: String, base: Option<String>, to: String, label: String) -> Result<Reverted, String> {
@@ -809,8 +865,8 @@ pub(crate) fn looks_private(path: &str) -> bool {
 pub(crate) fn protected_github_project(remote: &str) -> bool {
     let remote = remote.trim().trim_end_matches('/').to_ascii_lowercase();
     let remote = remote.trim_end_matches(".git");
-    remote.rsplit('/').next() == Some("oi-levels")
-        && (remote.contains("github.com/") || remote.contains("github.com:"))
+    remote.ends_with("github.com/jviani5/oi-levels")
+        || remote.ends_with("github.com:jviani5/oi-levels")
 }
 
 /// Pushes a run's branch to the project's GitHub remote. Ok(false) when the project has no GitHub remote.
@@ -842,16 +898,16 @@ pub(crate) fn backup(tree: &Path, branch: &str) -> Result<bool, String> {
 #[test]
 fn oi_levels_backups_are_blocked_before_contacting_github() {
     for remote in [
-        "https://github.com/example-owner/oi-levels.git",
-        "git@github.com:Example-Owner/OI-Levels.git",
-        "ssh://git@github.com/example-owner/oi-levels",
+        "https://github.com/jviani5/oi-levels.git",
+        "git@github.com:Jviani5/OI-Levels.git",
+        "ssh://git@github.com/jviani5/oi-levels",
     ] {
         let repo = tempfile::tempdir().unwrap();
         git(repo.path(), &["init", "-q"]).unwrap();
         git(repo.path(), &["remote", "add", "origin", remote]).unwrap();
         assert!(backup(repo.path(), "draft/test").unwrap_err().contains("local-only"));
     }
-    assert!(!protected_github_project("https://github.com/example-owner/other.git"));
+    assert!(!protected_github_project("https://github.com/jviani5/other.git"));
 }
 
 /// Removes a finished run's working copy once everything in it is committed. Ignored files, such as
@@ -1162,5 +1218,27 @@ mod commit_summary_tests {
         assert_eq!(git(&project, &["show", &format!("{head}:a.py")]).unwrap(), "one");
         assert!(git(&project, &["show", &format!("{head}:b.py")]).is_err(), "files added later are gone");
         assert!(revert_tree(&project, &trees, "draft/r", None, "zz; rm", "x").is_err());
+    }
+
+    #[test]
+    fn brings_back_only_the_named_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, trees) = (dir.path().join("project"), dir.path().join("trees"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("planner.py"), "cap = 2").unwrap();
+        std::fs::write(project.join("exams.csv"), "Biology").unwrap();
+        crate::project::baseline(&project).unwrap();
+        let tree = worktree(&project, &trees, "draft/f", None).unwrap();
+        let first = git(&tree, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(tree.join("planner.py"), "cap = 3").unwrap();
+        std::fs::write(tree.join("exams.csv"), "Biology\nComputer Science").unwrap();
+        std::fs::write(tree.join("helper.py"), "new").unwrap();
+        commit_leftovers(&tree, "later work").unwrap();
+        super::release(&tree).unwrap();
+        let (head, _) = super::restore_files_tree(&project, &trees, "draft/f", None, &first, &["planner.py".into(), "helper.py".into()], "Bring back: cap").unwrap();
+        assert_eq!(git(&project, &["show", &format!("{head}:planner.py")]).unwrap(), "cap = 2", "the named file comes back");
+        assert!(git(&project, &["show", &format!("{head}:helper.py")]).is_err(), "a named file that didn't exist then is removed");
+        assert!(git(&project, &["show", &format!("{head}:exams.csv")]).unwrap().contains("Computer Science"), "everything else stays as it is now");
+        assert!(super::restore_files_tree(&project, &trees, "draft/f", None, &first, &["../etc/passwd".into()], "x").is_err());
     }
 }
