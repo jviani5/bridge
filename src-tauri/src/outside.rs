@@ -203,6 +203,8 @@ fn changed_files(dir: &Path) -> Vec<String> {
         .filter(|p| !looks_secret(p) && (data_ok || !looks_private(p))).collect()
 }
 fn unpushed(dir: &Path) -> usize {
+    // A project that isn't on GitHub has nothing waiting to go there.
+    if !has_github_remote(dir) { return 0 }
     git(dir, &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"]).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0)
 }
 

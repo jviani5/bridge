@@ -733,14 +733,14 @@ mod tests {
         let source = temp.path().join("source");
         let desktop = temp.path().join("Desktop Workspaces");
         let store = Store::open(source.clone())?;
-        let graph = store.load("career-planning")?;
+        let graph = store.load("personal-website")?;
         fs::create_dir(&desktop)?;
         assert!(move_workspaces(&source, &desktop).is_err());
         assert!(source.exists());
         fs::remove_dir(&desktop)?;
         move_workspaces(&source, &desktop)?;
         assert!(!source.exists());
-        let graph_after_move = Store::open(desktop)?.load("career-planning")?;
+        let graph_after_move = Store::open(desktop)?.load("personal-website")?;
         assert_eq!(graph_after_move.revision, graph.revision);
         Ok(())
     }
@@ -749,13 +749,13 @@ mod tests {
     fn dimmed_nodes_require_a_reason_and_preserve_it_after_reload() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::open(directory.path().into())?;
-        let mut graph = store.load("career-planning")?;
+        let mut graph = store.load("personal-website")?;
         assert!(graph.nodes[0].emphasis.is_empty());
         graph.nodes[0].emphasis = "dimmed".into();
         assert!(store.save(graph.clone(), "Dimmed node").is_err());
         graph.nodes[0].dim_reason = "The test result contradicted the hypothesis.".into();
         store.save(graph, "Dimmed node")?;
-        let graph = store.load("career-planning")?;
+        let graph = store.load("personal-website")?;
         assert_eq!(graph.nodes[0].emphasis, "dimmed");
         assert_eq!(
             graph.nodes[0].dim_reason,
@@ -768,14 +768,14 @@ mod tests {
     fn stale_graph_cannot_overwrite_a_newer_note_or_relationship() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::open(directory.path().into())?;
-        let mut first = store.load("trading-bot")?;
-        let mut stale = store.load("trading-bot")?;
+        let mut first = store.load("personal-website")?;
+        let mut stale = store.load("personal-website")?;
         first.nodes[0].body = "A concurrent edit documented in Markdown.".into();
         first.edges[0].label = "initial version".into();
         let latest = store.save(first, "Updated the test plan")?;
         stale.nodes[0].summary = "Stale summary".into();
         assert!(store.save(stale, "Save from a stale editor").is_err());
-        let current = store.load("trading-bot")?;
+        let current = store.load("personal-website")?;
         assert_eq!(latest.revision, current.revision);
         assert_eq!(
             current.nodes[0].body,
@@ -793,11 +793,11 @@ mod tests {
     fn malformed_relationship_leaves_the_last_valid_snapshot_intact() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::open(directory.path().into())?;
-        let mut graph = store.load("trading-bot")?;
+        let mut graph = store.load("personal-website")?;
         let revision = graph.revision.clone();
         graph.edges[0].target = "unknown".into();
         assert!(store.save(graph, "Invalid edit").is_err());
-        assert_eq!(store.load("trading-bot")?.revision, revision);
+        assert_eq!(store.load("personal-website")?.revision, revision);
         Ok(())
     }
 
@@ -805,7 +805,7 @@ mod tests {
     fn attachments_backups_and_archive_survive_reopen() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::open(directory.path().into())?;
-        let mut graph = store.load("trading-bot")?;
+        let mut graph = store.load("personal-website")?;
         let attachment = store.attach(
             &graph.id,
             "observations.txt".into(),

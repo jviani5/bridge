@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { RotateCw } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
@@ -20,7 +21,8 @@ function span(seconds: number) {
 export function UsageBars() {
   const [usage, setUsage] = useState<AgentUsage[]>([])
   const [checking, setChecking] = useState(false)
-  const [error, setError] = useState('')
+  // Why Claude's usage couldn't be read: missing CLI, signed out, or signed in without plan usage.
+  const [error, setError] = useState<{ kind: string; text: string }>()
   const [, tick] = useState(0)
   const load = () => invoke<AgentUsage[]>('agent_usage').then(setUsage).catch(() => {})
   useEffect(() => {
@@ -30,8 +32,11 @@ export function UsageBars() {
     return () => { clearInterval(timer); void stop.then(off => off()) }
   }, [])
   async function check() {
-    setChecking(true); setError('')
-    try { await invoke('agent_usage_check'); await load() } catch (e) { setError(String(e)) } finally { setChecking(false) }
+    setChecking(true); setError(undefined)
+    try { await invoke('agent_usage_check'); await load() } catch (e) {
+      const [kind, text] = String(e).includes('|') ? String(e).split('|', 2) : ['unavailable', String(e)]
+      setError({ kind, text })
+    } finally { setChecking(false) }
   }
   const now = Date.now() / 1000
   const claude = usage.find(u => u.agent === 'claude')
@@ -55,6 +60,11 @@ export function UsageBars() {
       })}
     </div>)}
     {!claude && <button className="usage-empty" onClick={() => void check()} disabled={checking}>{checking ? 'Checking Claude…' : 'Show Claude usage'}</button>}
-    {error && <p className="usage-error">{error}</p>}
+    {error && <div className="usage-error" role="status">
+      <p>{error.text}</p>
+      {error.kind === 'missing' && <button type="button" onClick={() => void openUrl('https://github.com/anthropics/claude-code')}>How to install</button>}
+      {error.kind === 'signed-out' && <button type="button" onClick={() => void invoke('claude_sign_in').catch(e => setError({ kind: 'unavailable', text: String(e) }))}>Sign in</button>}
+      <button type="button" onClick={() => void check()} disabled={checking}>{checking ? 'Checking…' : 'Try again'}</button>
+    </div>}
   </section>
 }

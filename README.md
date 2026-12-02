@@ -22,10 +22,12 @@ Long AI projects lose their memory. Each Claude Code or Codex session starts fre
 
 - **An overview that stays current.** What the project is, what it does now and what's still open, rewritten by a local AI as work lands.
 - **Your project split into components.** Every prompt and every change is sorted into the part it's about, automatically.
-- **Ask the project.** "Did we try a lighter schedule?" is answered from your own history, with links to the original work. It runs on your Mac and costs nothing.
+- **Ask the project.** "Did we try a lighter schedule?" is answered from your own history, with links to the original work. It runs on your Mac and costs nothing, and the overview suggests questions worth asking.
 - **Bring anything back.** "Bring back the planner from before we added days left" restores just those files, as a new step you can undo.
 - **Backed up without thinking about it.** Every change goes to GitHub and into `main`. Secrets stay in one file that's never pushed.
 - **Works with work done elsewhere.** Use Claude Code or Codex in a terminal as usual; when you come back, Bridge offers to take it in.
+- **Charts and live previews in the chat.** Ask for a chart of your results or to see a page, and it shows up in the conversation, ready to save as a finding.
+- **You stay in charge of what the AI may run.** When Claude, Codex, Gemini or Cursor is refused a command, Bridge shows exactly what and lets you allow it once or for the project.
 
 ## Screenshots
 
@@ -54,13 +56,15 @@ Bridge doesn't replace your AI tool: it runs Claude Code, Codex or Gemini CLI fo
 
 1. **[Download Bridge.dmg](https://github.com/jviani5/bridge/releases/latest/download/Bridge.dmg)**, open it, and drag **Bridge** into **Applications**.
 2. **Open Bridge.** It isn't notarized by Apple yet, so the first time macOS says it can't check it. Open **System Settings → Privacy & Security** and click **Open Anyway**. You only do this once.
-3. **Follow the start screen.** If Git is missing, click **Install Git**. Apple installs its free command line tools in a few minutes; you don't need Xcode.
+3. **Follow the setup.** On first launch Bridge shows how to connect **Ollama** (the free local AI) and **GitHub** (backups), step by step, and offers **Install Git** if it's missing (Apple's free command line tools; no Xcode). You can start with a made-up sample project, **Personal Website**, a small real website to try charts and previews on; start your own instead and it goes away.
 
 You need an AI coding tool signed in once: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex) or [Gemini CLI](https://geminicli.com/docs/get-started/installation/).
 
 Optional:
-- **[Ollama](https://ollama.com/download)** for the free local AI that writes the overview, sorts work and answers questions. Bridge offers to download its two small models.
-- **[GitHub CLI](https://cli.github.com)**, signed in with `gh auth login`, for automatic backups to GitHub.
+- **[Ollama](https://ollama.com/download)** for the free local AI that writes the overview, sorts work and answers questions. Bridge walks you through it and downloads its two small models, with progress shown.
+- **[GitHub CLI](https://cli.github.com)** for automatic backups. Click **Not on GitHub** in Bridge to sign in and create or connect a repository.
+
+Asking Claude Code or Codex to install it for you? Point it at this repository: [AGENTS.md](AGENTS.md) tells it to install the app, not build from source.
 
 <details>
 <summary>Prefer Terminal for step 2?</summary>
@@ -89,6 +93,8 @@ Components are views, not copies: all prompts share one line of code, so the par
 - **Secrets:** each project gets `.bridge/secrets.env`, which Git ignores. Bridge tells Claude Code, Codex and Gemini (through `AGENTS.md`) to keep keys and tokens there. Secrets pasted into a prompt are hidden before a conversation is saved.
 - **Memory:** the project's `memory/` folder holds Markdown and JSON for kept chats, findings, the overview, components and open questions, on your Mac.
 - **AI usage:** the local AI (Ollama) runs on your Mac. **Prompt AI** uses the CLI you choose, which sends the prompt and selected context to that provider.
+- **Permissions:** each AI runs with a short list of what it may do. Anything else it's refused shows above the message box: allow it once, or always for that project. Risky commands (like `rm` or `curl`) are only ever allowed exactly, once.
+- **GitHub:** Bridge connects a project only to a new repository, an empty one, or one that already holds that project. It won't mix two projects.
 
 ## Build from source
 

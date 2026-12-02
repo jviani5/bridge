@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { ChevronRight, RefreshCw, X } from 'lucide-react'
+import { ChevronRight, RefreshCw, Search, X } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { embedNow, similarity } from './localModel'
 import { plain, type SearchItem } from './Search'
@@ -23,6 +23,8 @@ export type ProjectMap = {
   filedSinceRewrite?: number
   /** What's still open, and what was answered (by a record the local AI found, or ticked off by you). */
   questions?: OpenQuestion[]
+  /** "Try asking" questions about work already done, each answerable from the project's memory. */
+  asks?: string[]
 }
 export type OpenQuestion = { id: string; text: string; component?: string; status: 'open' | 'answered'; answer?: string; ref?: string; by?: 'ai' | 'you' | 'run'; at: string }
 
@@ -94,9 +96,15 @@ export async function makeProjectMap(project: string, items: SearchItem[], previ
   components.sort((a, b) => (order.get(a.id) ?? 1000) - (order.get(b.id) ?? 1000))
   const moves = Object.fromEntries(Object.entries(previous?.moves ?? {}).filter(([, to]) => to === '' || seen.has(to)))
   const map: ProjectMap = { at: new Date().toISOString(), sources: [...sources.map(item => item.id), ...rest.map(item => item.id)], overview: reply.overview.trim(), components, moves }
-  step('Step 3 of 3: updating open questions')
+  step('Step 3 of 3: updating open questions and questions to try')
   map.questions = await checkQuestions(project, map, sources, previous?.questions ?? []).catch(() => previous?.questions ?? [])
+  map.asks = await makeAsks(project, sources).catch(() => previous?.asks)
   return map
+}
+
+/** "Try asking" questions from the newest records: what was tried, why something was dropped, what changed a result. */
+export async function makeAsks(project: string, sources: SearchItem[]): Promise<string[]> {
+  return invoke<string[]>('local_try_asking', { project, sources: [...sources].sort(newestFirst).slice(0, 24).map(item => ({ title: `${kindWords[item.kind]}: ${item.title}`, date: day(item.at), text: `${item.status ? `${statusWords[item.status] ?? item.status}. ` : ''}${item.text}` })) })
 }
 
 /** Asks the local AI which open questions the records now answer, and what new ones they raise. */
@@ -166,6 +174,7 @@ export function mapMarkdown(project: string, map: ProjectMap, items: SearchItem[
     map.overview.replace(/\[(\d+)\]/g, (_, n) => `[${byId.get(map.sources[Number(n) - 1])?.title ?? n}]`), '']
   const open = (map.questions ?? []).filter(q => q.status === 'open')
   if (open.length) lines.push('## Open questions', '', ...open.map(q => `- [ ] ${q.text}`), '')
+  if (map.asks?.length) lines.push('## Try asking', '', ...map.asks.map(q => `- ${q}`), '')
   const answered = (map.questions ?? []).filter(q => q.status === 'answered')
   if (answered.length) lines.push('## Reviewed questions', '', ...answered.map(q => `- [x] ${q.text}${q.answer ? ` ${q.answer}` : ''}`), '')
   for (const c of map.components) {
@@ -276,9 +285,11 @@ function SinceLastVisit({ since, items, open }: { since: string; items: SearchIt
   </section>
 }
 
-export function ProjectOverview({ name, map, items, mapping, error, refresh, openComponent, open, since }: {
+export function ProjectOverview({ name, map, items, mapping, error, refresh, openComponent, open, since, ask }: {
   name: string; map?: ProjectMap; items: SearchItem[]; mapping: boolean; error: string; refresh?: () => void
   openComponent: (id: string) => void; open: (ref: string) => void
+  /** Ask one of the map's "Try asking" questions. */
+  ask?: (question: string) => void
   /** When this project was last opened before now, for "since you were last here". */
   since?: string
 }) {
@@ -290,6 +301,9 @@ export function ProjectOverview({ name, map, items, mapping, error, refresh, ope
       : <p className="overview-text muted">{mapping ? 'The local AI is reading this project’s history to write its overview…'
         : items.length ? 'No overview yet. The local AI writes one from the project’s eras, chats, versions and evidence.'
           : 'Nothing saved yet. Describe what to build in the box below; the overview is written once there is history to read.'}</p>}
+    {ask && map?.asks && map.asks.length > 0 && <div className="overview-suggests" aria-label="Questions to try">
+      {map.asks.slice(0, 3).map(question => <button key={question} type="button" className="overview-suggest" onClick={() => ask(question)}><Search size={13} /> {question}</button>)}
+    </div>}
     <footer className="overview-footer">
       {refresh && <button className="button subtle" type="button" disabled={mapping} onClick={refresh}>
         <RefreshCw size={13} className={mapping ? 'spin' : undefined} /> {mapping ? 'Mapping…' : map ? 'Refresh overview' : 'Write overview'}</button>}

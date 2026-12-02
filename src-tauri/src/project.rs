@@ -74,6 +74,83 @@ pub fn create_folder(parent: &Path, name: &str, about: &str) -> Result<PathBuf, 
     Ok(dir)
 }
 
+/// The Personal Website sample's own code: a small static site in three commits that match the sample's versions,
+/// plus the measured results as a CSV, so asking for a chart or a look at the homepage works like in a real project.
+fn sample_site(dir: &Path) -> Result<(), String> {
+    let commit = |message: &str| -> Result<(), String> {
+        let run = |args: &[&str]| crate::agents::git(dir, args).map(|_| ());
+        run(&["add", "-A"])?;
+        run(&["-c", "user.name=Bridge sample", "-c", "user.email=sample@bridge.local", "commit", "-q", "-m", message])
+    };
+    let write = |path: &str, text: &str| -> Result<(), String> {
+        let file = dir.join(path);
+        if let Some(parent) = file.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+        std::fs::write(file, text).map_err(|e| e.to_string())
+    };
+    crate::agents::git(dir, &["init", "-q", "-b", "main"])?;
+    write("README.md", "# Personal Website\n\nA made-up portfolio site, Bridge's sample project. Open `index.html` in a browser.\n\n`data/results.csv` has the Lighthouse performance score and page weight measured for each version.\n")?;
+    write("styles.css", r#":root { --bg: #fbfaf7; --text: #1d1d1f; --muted: #6b6b70; --card: #ffffff; --line: #e7e5df; --accent: #5b5bd6; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111113; --text: #f2f2f3; --muted: #a0a0a8; --card: #1a1a1d; --line: #2a2a2f; --accent: #9d9dff; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 17px/1.6 -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+main { max-width: 760px; margin: 0 auto; padding: 72px 24px; }
+h1 { font-size: 40px; line-height: 1.1; margin: 0 0 12px; letter-spacing: -.02em; }
+.intro { color: var(--muted); font-size: 19px; margin: 0 0 40px; }
+.projects { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; }
+.card { display: block; padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: inherit; text-decoration: none; }
+.card b { display: block; margin-bottom: 4px; }
+.card span { color: var(--muted); font-size: 15px; }
+.card .shot { height: 110px; border-radius: 9px; margin-bottom: 12px; background: linear-gradient(135deg, #c7d2fe, #fbcfe8); }
+footer { margin-top: 48px; color: var(--muted); }
+a { color: var(--accent); }
+"#)?;
+    let page = |cards: &str, extra: &str| format!(r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Morgan Lee</title><link rel="stylesheet" href="styles.css"></head>
+<body><main>
+<h1>Morgan Lee</h1>
+<p class="intro">I build small tools that make studying and planning easier.</p>
+<section class="projects">
+{cards}
+</section>
+{extra}
+<footer>Get in touch: <a href="mailto:morgan@example.com">morgan@example.com</a></footer>
+</main></body>
+</html>
+"#);
+    let card = |href: &str, title: &str, about: &str| format!(r#"  <a class="card" href="{href}"><div class="shot" role="img" aria-label="Screenshot of {title}"></div><b>{title}</b><span>{about}</span></a>"#);
+    let cards = [card("#", "Study planner", "Turns a list of exams into a day-by-day plan."), card("#", "Recipe scaler", "Scales a recipe and converts units."), card("#", "Trail log", "Keeps notes from weekend hikes.")].join("\n");
+    write("index.html", &page(&cards, ""))?;
+    write("data/results.csv", "version,date,lighthouse_performance,page_weight_mb\nOne-page portfolio,2026-11-12,71,1.8\n")?;
+    commit("One-page portfolio")?;
+    let cards = [card("projects/study-planner.html", "Study planner", "Turns a list of exams into a day-by-day plan."), card("projects/recipe-scaler.html", "Recipe scaler", "Scales a recipe and converts units."), card("projects/trail-log.html", "Trail log", "Keeps notes from weekend hikes.")].join("\n");
+    write("index.html", &page(&cards, r#"<p><a href="blog/">Writing</a> · notes on what I build and why.</p>"#))?;
+    for (slug, title, about) in [("study-planner", "Study planner", "A command-line tool that reads exam dates and writes a study plan with rest days and review sessions."), ("recipe-scaler", "Recipe scaler", "Scales a recipe to any number of servings and converts between cups and grams."), ("trail-log", "Trail log", "A small app for notes and photos from weekend hikes.")] {
+        write(&format!("projects/{slug}.html"), &format!("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title><link rel=\"stylesheet\" href=\"../styles.css\"></head>\n<body><main><p><a href=\"../index.html\">← Morgan Lee</a></p><h1>{title}</h1><p class=\"intro\">{about}</p></main></body></html>\n"))?;
+    }
+    write("blog/2026-11-18-why-a-portfolio.md", "# Why a portfolio\n\nA place to show what I've built, and what I learned building it.\n")?;
+    write("data/results.csv", "version,date,lighthouse_performance,page_weight_mb\nOne-page portfolio,2026-11-12,71,1.8\nProject pages and a blog,2026-11-18,72,1.9\n")?;
+    commit("Project pages and a blog")?;
+    write("index.html", &page(&cards.replace(r#"<div class="shot""#, r#"<div class="shot" data-format="webp" loading="lazy""#), r#"<p><a href="blog/">Writing</a> · notes on what I build and why.</p>"#))?;
+    write("data/results.csv", "version,date,lighthouse_performance,page_weight_mb\nOne-page portfolio,2026-11-12,71,1.8\nProject pages and a blog,2026-11-18,72,1.9\n\"Smaller, faster images\",2026-11-24,96,0.6\n")?;
+    commit("Smaller, faster images")?;
+    Ok(())
+}
+
+/// Creates the sample's folder next to your projects (personal-website, or a free variant of the name) and returns it.
+#[tauri::command]
+pub async fn sample_project_folder() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let parent = default_parent();
+        std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+        let dir = (0..50).map(|n| parent.join(if n == 0 { "personal-website".to_string() } else { format!("personal-website-{}", n + 1) }))
+            .find(|d| !d.exists()).ok_or("Couldn't find a free folder name for the sample.")?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        sample_site(&dir)?;
+        Ok(dir.display().to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub fn project_default_parent() -> String {
     default_parent().display().to_string()
@@ -166,6 +243,19 @@ pub struct History { pub doc: serde_json::Value, pub source: String }
 #[tauri::command]
 pub async fn project_history(path: String) -> Option<History> {
     tauri::async_runtime::spawn_blocking(move || history(Path::new(&path)).map(|(doc, source)| History { doc, source })).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod sample_tests {
+    #[test]
+    fn the_sample_site_has_three_versions_and_its_results() {
+        let dir = tempfile::tempdir().unwrap();
+        super::sample_site(dir.path()).unwrap();
+        let log = crate::agents::git(dir.path(), &["log", "--format=%s"]).unwrap();
+        assert_eq!(log.lines().collect::<Vec<_>>(), ["Smaller, faster images", "Project pages and a blog", "One-page portfolio"]);
+        assert_eq!(std::fs::read_to_string(dir.path().join("data/results.csv")).unwrap().lines().count(), 4);
+        assert!(dir.path().join("projects/study-planner.html").exists());
+    }
 }
 
 #[cfg(test)]

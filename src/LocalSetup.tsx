@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
-import { Check, Cpu, Download, LoaderCircle, Play } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { listen } from '@tauri-apps/api/event'
+import { openUrl } from '@tauri-apps/plugin-opener'
+import { Check, Cpu, Download, ExternalLink, LoaderCircle, Play, RotateCw } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { chooseModels, chosenModels, localJobs, restartLocalModel, useLocalModel } from './localModel'
 
 /**
@@ -9,18 +11,41 @@ import { chooseModels, chosenModels, localJobs, restartLocalModel, useLocalModel
  */
 type Status = { installed: boolean; running: boolean; models: string[]; chat: string; embed: string; chat_ready: boolean; embed_ready: boolean }
 const isEmbedding = (name: string) => /embed|bge|minilm|e5-|gte/i.test(name)
-const sizes: Record<string, string> = { 'qwen3:4b': '2.5 GB', 'nomic-embed-text': '270 MB' }
+const sizes: Record<string, number> = { 'qwen3:4b': 2.5, 'nomic-embed-text': 0.27, 'all-minilm': 0.046 }
+const gb = (bytes: number) => bytes < 1e9 ? `${Math.max(1, Math.round(bytes / 1e6))} MB` : `${(bytes / 1e9).toFixed(1)} GB`
+type Pull = { model: string; status?: string; completed?: number; total?: number }
 
 export function LocalSetup() {
   const [status, setStatus] = useState<Status>()
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [expanded, setExpanded] = useState(false)
-  const refresh = () => invoke<Status>('local_status').then(setStatus).catch(() => undefined)
-  useEffect(() => { void refresh() }, [])
+  const [pull, setPull] = useState<Pull>()
+  // Setup finished while you watched: say so, once, before the panel folds into its quiet line.
+  const [justReady, setJustReady] = useState(false)
+  const wasReady = useRef<boolean | undefined>(undefined)
+  // Only a step you had to take (install Ollama, download the models) earns the "ready" note; Bridge starting
+  // Ollama on its own at launch doesn't.
+  const neededYou = useRef(false)
+  const refresh = () => invoke<Status>('local_status').then(next => {
+    const ready = next.running && next.chat_ready && next.embed_ready
+    if (!next.installed || (next.running && !ready)) neededYou.current = true
+    if (wasReady.current === false && ready && neededYou.current) setJustReady(true)
+    wasReady.current = ready
+    setStatus(next)
+  }).catch(() => undefined)
+  useEffect(() => {
+    void refresh()
+    // While something's missing, look again every few seconds and whenever Bridge comes back to the front,
+    // so installing Ollama elsewhere shows up here without a click.
+    const timer = window.setInterval(() => { if (!wasReady.current) void refresh() }, 4000)
+    window.addEventListener('focus', refresh)
+    const unlisten = listen<Pull>('local-pull', event => setPull(event.payload))
+    return () => { window.clearInterval(timer); window.removeEventListener('focus', refresh); void unlisten.then(off => off()) }
+  }, [])
   async function act(label: string, work: () => Promise<unknown>) {
     setBusy(label); setError('')
-    try { await work(); restartLocalModel() } catch (e) { setError(String(e)) } finally { setBusy(''); void refresh() }
+    try { await work(); restartLocalModel() } catch (e) { setError(String(e)) } finally { setBusy(''); setPull(undefined); void refresh() }
   }
   if (!status) return null
   const chatModels = status.models.filter(m => !isEmbedding(m))
@@ -30,7 +55,9 @@ export function LocalSetup() {
   const pick = (kind: 'chat' | 'embed', value: string) => void act('choose', () => chooseModels({ ...chosenModels(), [kind]: value }))
 
   // Working: one quiet line. Something to fix, or asked to change models: the full panel.
-  const open = expanded || !ready
+  const open = expanded || !ready || justReady
+  const total = missing.reduce((sum, model) => sum + (sizes[model] ?? 0), 0)
+  const percent = pull?.total ? Math.min(100, Math.round(100 * (pull.completed ?? 0) / pull.total)) : undefined
   return <section className={`local-setup${open ? '' : ' compact'}`} aria-label="Local AI">
     <header>
       <Cpu size={15} />
@@ -40,7 +67,11 @@ export function LocalSetup() {
       {ready && <button type="button" className="local-change" onClick={() => setExpanded(v => !v)}>{open ? 'Done' : 'Change'}</button>}
     </header>
     {open && <p>Runs on this Mac through Ollama. It writes the overviews, labels and summaries, and finds what you tried before. Nothing leaves your computer.</p>}
-    {!status.installed && <p className="local-step">Install Ollama from ollama.com, then come back here.</p>}
+    {justReady && <p className="local-done" role="status"><Check size={14} /> Local AI is ready. Bridge starts it on its own from now on.</p>}
+    {!status.installed && <div className="local-step">
+      <span><b>Step 1 of 2.</b> Install Ollama (free), open it once, then come back. Bridge notices on its own.</span>
+      <button type="button" className="button" onClick={() => void openUrl('https://ollama.com/download')}><ExternalLink size={14} /> Download Ollama</button>
+    </div>}
     {status.installed && !status.running && <button type="button" className="button" disabled={Boolean(busy)} onClick={() => void act('start', () => invoke('local_start'))}>
       {busy === 'start' ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />} Start Ollama</button>}
     {open && status.running && <div className="local-models">
@@ -57,9 +88,16 @@ export function LocalSetup() {
         <small>Grouping prompts and search</small>
       </label>
     </div>}
-    {status.running && missing.map(model => <button key={model} type="button" className="button" disabled={Boolean(busy)} onClick={() => void act(`pull ${model}`, () => invoke('local_pull', { model }))}>
-      {busy === `pull ${model}` ? <><LoaderCircle size={14} className="spin" /> Downloading {model}…</> : <><Download size={14} /> Download {model}{sizes[model] ? ` (${sizes[model]})` : ''}</>}
-    </button>)}
+    {status.running && missing.length > 0 && <div className="local-step">
+      <span><b>Step 2 of 2.</b> Download {missing.length === 1 ? 'the small model' : 'the two small models'} Bridge uses ({missing.join(' and ')}{total ? `, about ${total < 1 ? `${Math.round(total * 1000)} MB` : `${total.toFixed(1)} GB`}` : ''}).</span>
+      {busy === 'pull'
+        ? <div className="local-progress" role="progressbar" aria-valuenow={percent ?? 0} aria-valuemin={0} aria-valuemax={100}>
+            <span>{pull?.model ?? missing[0]} · {pull?.total ? `${gb(pull.completed ?? 0)} of ${gb(pull.total)}` : (pull?.status ?? 'starting')}</span>
+            <i style={{ width: `${percent ?? 2}%` }} />
+          </div>
+        : <button type="button" className="button" disabled={Boolean(busy)} onClick={() => void act('pull', async () => { for (const model of missing) await invoke('local_pull', { model }) })}>
+            {error ? <><RotateCw size={14} /> Try again</> : <><Download size={14} /> Download models</>}</button>}
+    </div>}
     {error && <p className="local-error" role="alert">{error}</p>}
   </section>
 }

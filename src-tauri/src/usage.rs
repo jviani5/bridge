@@ -140,12 +140,24 @@ pub async fn agent_usage() -> Vec<AgentUsage> {
     }).await.unwrap_or_default()
 }
 
+/// Opens Terminal with Claude Code, whose first screen signs you in; Bridge checks usage again when you come back.
+#[tauri::command]
+pub fn claude_sign_in() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let binary = crate::agents::locate("claude").ok_or("Claude Code isn't installed on this Mac.")?;
+    let file = std::env::temp_dir().join("bridge-claude-sign-in.command");
+    std::fs::write(&file, format!("#!/bin/zsh\necho 'Sign in to Claude Code here (type /login if it does not ask), then go back to Bridge.'\n'{}'\n", binary.display())).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    std::process::Command::new("/usr/bin/open").arg(&file).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Asks Claude Code for a one-word reply with its smallest model, only to read its current usage.
 #[tauri::command]
 pub async fn agent_usage_check() -> Result<Vec<Window>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         use std::io::{BufRead, BufReader};
-        let binary = crate::agents::locate("claude").ok_or("Claude Code isn't installed.")?;
+        // Errors start with which case it is (missing, signed-out, unavailable), so the sidebar can offer the right fix.
+        let binary = crate::agents::locate("claude").ok_or("missing|Claude Code isn't installed on this Mac.")?;
         let mut child = std::process::Command::new(binary)
             .args(["-p", "Reply with the single word OK.", "--model", "haiku", "--output-format", "stream-json", "--verbose", "--max-turns", "1"])
             .current_dir(std::env::temp_dir())
@@ -154,17 +166,23 @@ pub async fn agent_usage_check() -> Result<Vec<Window>, String> {
         let out = child.stdout.take().ok_or("No output")?;
         let started = std::time::Instant::now();
         let mut found = None;
+        let (mut signed_out, mut answered) = (false, false);
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(w) = from_claude_line(&line) {
                 found = Some(w);
             }
+            let lower = line.to_lowercase();
+            if lower.contains("/login") || lower.contains("not logged in") || lower.contains("invalid api key") || lower.contains("authentication_error") || lower.contains("oauth token has expired") { signed_out = true }
+            if lower.contains("\"type\":\"result\"") && lower.contains("\"is_error\":false") { answered = true }
             if started.elapsed() > Duration::from_secs(60) {
                 break;
             }
         }
         let _ = child.kill();
         let _ = child.wait();
-        let windows = found.ok_or("Claude Code didn't report its usage. Check that it's signed in.")?;
+        let windows = found.ok_or(if signed_out { "signed-out|Claude Code is signed out." }
+            else if answered { "unavailable|Claude Code is signed in but didn't report plan usage. Accounts that use an API key have no plan limits to show." }
+            else { "unavailable|Claude Code didn't answer. Try again in a moment." })?;
         record("claude", windows.clone());
         Ok(windows)
     }).await.map_err(|e| e.to_string())?

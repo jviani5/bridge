@@ -354,6 +354,61 @@ fn open_questions(project: &str, overview: &str, components: &[String], previous
     }).collect())
 }
 
+/// "Try asking" questions for the overview: short questions about work already done (what was tried, why something
+/// was dropped, what changed a number), each answerable from a record, so clicking one gets a real answer from memory.
+/// The phrasing examples in the instructions; the small model sometimes returns them as they are.
+const EXAMPLES: [&str; 2] = ["why did we drop the redis cache", "what made checkout faster"];
+fn try_asking(project: &str, sources: &[(String, String, String)]) -> Result<Vec<String>, String> {
+    let list: String = sources.iter().take(24).enumerate()
+        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(180).collect::<String>())).collect();
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "required": ["questions"], "properties": { "questions": { "type": "array", "minItems": 3, "maxItems": 5, "items": {
+            "type": "object", "required": ["question", "record"], "properties": { "question": { "type": "string" }, "record": { "type": "integer" } } } } } },
+        "options": { "temperature": 0, "num_predict": 300, "num_ctx": 4096 },
+        "messages": [
+            { "role": "system", "content": "You suggest questions someone returning to a project could ask to remember what was already done. Reply as JSON {\"questions\": [{\"question\": \"...\", \"record\": 3}]}. Each question is about one specific thing in the records: what was tried for it, why it was dropped or kept, or what changed a result. It names that thing in the record's own words, is at most 9 words, starts with What, Why, How or Did, and ends with a question mark, phrased the way a person would ask it (in the style of \"Why did we drop the Redis cache?\" or \"What made checkout faster?\"). record is the number of the record that answers it. Use a different record for each question. Never ask what to do next." },
+            { "role": "user", "content": format!("Project: {project}\n\nRecords, newest first:\n{list}") },
+        ],
+    }), 90)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    #[derive(serde::Deserialize)]
+    struct Item { question: String, record: usize }
+    #[derive(serde::Deserialize)]
+    struct Raw { questions: Vec<Item> }
+    let raw: Raw = serde_json::from_str(content).map_err(|e| format!("The local AI's questions weren't readable: {e}"))?;
+    let n = sources.len().min(24);
+    // A question must share a real word with the record it cites, so it's about this project and answerable
+    // (and never one of the examples in the instructions).
+    let grounded = |q: &str, record: usize| {
+        let (title, _, text) = &sources[record - 1];
+        let haystack = format!("{title} {text}").to_lowercase();
+        q.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4 && !["what", "were", "with", "that", "this", "does", "from", "have", "made", "make", "drop", "dropped", "about"].contains(w))
+            .any(|w| haystack.contains(w))
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut used = Vec::new();
+    for item in raw.questions {
+        // One question per record: two about the same thing waste a slot.
+        if used.contains(&item.record) { continue }
+        let q = item.question.trim().trim_end_matches('?').trim().to_string();
+        let words = q.split_whitespace().count();
+        let starts = ["what", "why", "how", "did"].iter().any(|w| q.to_lowercase().starts_with(w));
+        let forward = ["should", "next", "will we", "could we"].iter().any(|w| q.to_lowercase().contains(w));
+        let dup = out.iter().any(|o| o.to_lowercase() == format!("{q}?").to_lowercase());
+        if item.record >= 1 && item.record <= n && (3..=12).contains(&words) && starts && !forward && !dup && grounded(&q, item.record) && !EXAMPLES.contains(&q.to_lowercase().as_str()) { used.push(item.record); out.push(format!("{q}?")) }
+        if out.len() == 3 { break }
+    }
+    if out.is_empty() { return Err("The local AI didn't suggest any questions".into()) }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn local_try_asking(project: String, sources: Vec<Source>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || try_asking(&project, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
+        .await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn local_open_questions(project: String, overview: String, components: Vec<String>, previous: Vec<String>, reviewed: Option<Vec<String>>, sources: Vec<Source>) -> Result<Vec<Question>, String> {
     tauri::async_runtime::spawn_blocking(move || open_questions(&project, &overview, &components, &previous, &reviewed.unwrap_or_default(), &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
@@ -436,7 +491,9 @@ pub fn local_set_models(chat: String, embed: String) -> Result<(), String> {
 pub async fn local_start() -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(|| {
         if !std::path::Path::new(APP).exists() { return Err("Ollama isn't installed. Get it from ollama.com.".to_string()) }
-        Command::new("/usr/bin/open").arg(APP).status().map_err(|e| e.to_string())?;
+        // In the background and hidden (-g -j), so Bridge stays in front; an Ollama that's already running is reused.
+        if installed().is_some() { return Ok(true) }
+        Command::new("/usr/bin/open").args(["-g", "-j", APP]).status().map_err(|e| e.to_string())?;
         for _ in 0..40 {
             if installed().is_some() { return Ok(true) }
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -445,13 +502,29 @@ pub async fn local_start() -> Result<bool, String> {
     }).await.map_err(|e| e.to_string())?
 }
 
-/// Downloads a model into Ollama, when you ask for it on the start screen.
+/// Downloads a model into Ollama, when you ask for it on the start screen. Progress goes to the window as
+/// `local-pull` events ({model, status, completed, total}) so the setup can show how far along it is.
 #[tauri::command]
-pub async fn local_pull(model: String) -> Result<(), String> {
+pub async fn local_pull(app: tauri::AppHandle, model: String) -> Result<(), String> {
+    use std::io::BufRead;
+    use tauri::Emitter;
     if model.is_empty() || model.len() > 80 || !model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c)) { return Err("That isn't a model name.".into()) }
     tauri::async_runtime::spawn_blocking(move || {
-        let body = json!({ "model": model, "stream": false });
-        post("/api/pull", &body, 3600).map(|_| ())
+        let mut child = Command::new("/usr/bin/curl")
+            .args(["-sS", "-N", "--fail", "--max-time", "7200", "-H", "Content-Type: application/json", "--data-binary", "@-", &format!("{SERVER}/api/pull")])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|e| e.to_string())?;
+        child.stdin.take().ok_or("No input")?.write_all(json!({ "model": model, "stream": true }).to_string().as_bytes()).map_err(|e| e.to_string())?;
+        let mut failure = None;
+        for line in std::io::BufReader::new(child.stdout.take().ok_or("No output")?).lines().map_while(Result::ok) {
+            let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+            if let Some(error) = event["error"].as_str() { failure = Some(error.to_string()); continue }
+            let _ = app.emit("local-pull", json!({ "model": model, "status": event["status"], "completed": event["completed"], "total": event["total"] }));
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if let Some(error) = failure { return Err(format!("The download stopped: {error}. Check your connection and try again.")) }
+        if !out.status.success() { return Err("The download stopped. Check your connection and that Ollama is running, then try again.".into()) }
+        Ok(())
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -518,6 +591,20 @@ mod overview_template {
     #[test]
     fn drops_record_notes() {
         assert_eq!(super::drop_record_notes("v2.2 peak (record 17) and OI (records 3 and 5) (2.5× ATR)").split_whitespace().collect::<Vec<_>>().join(" "), "v2.2 peak and OI (2.5× ATR)");
+    }
+
+    #[test]
+    #[ignore = "needs the local model"]
+    fn local_try_asking_questions() {
+        let srcs: Vec<(String, String, String)> = [
+            ("Version: Smaller, faster images", "Nov 24", "Kept. Images converted to WebP and sized per screen; page weight 1.9 MB to 0.6 MB, Lighthouse 72 to 96."),
+            ("Note: Dark mode toggle dropped", "Nov 20", "A toggle flashed the light theme on load; dropped for the system setting with CSS only."),
+            ("Note: Contact form or email link?", "Nov 26", "Four of five people tapped the email link; the form was not built."),
+            ("Version: Project pages and a blog", "Nov 18", "Each project gets its own page; posts are Markdown."),
+        ].iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
+        let qs = super::try_asking("Personal Website", &srcs).unwrap();
+        eprintln!("{qs:#?}");
+        assert!(!qs.is_empty() && qs.len() <= 3 && qs.iter().all(|q| q.ends_with('?')));
     }
 
     #[test]

@@ -30,7 +30,7 @@ function saveNotices(next: CompletionNotice[]) {
 export function dismissCompletion(id: string) {
   saveNotices(notices.filter(notice => notice.id !== id))
 }
-interface Run { sessionOnly?: boolean; kind?: Kind; startedAt?: number; finishedAt?: number; id: string; node: string; agent: string; lines: string[]; running: boolean; status: string; reply: string; replyBlock?: { id: string; start: number }; succeeded?: boolean; commit?: string; storageKey?: string; destination?: CompletionNotice; worktree?: string }
+interface Run { allowed?: string[]; instruction?: string; refused?: string[]; blocked?: string; sessionOnly?: boolean; kind?: Kind; startedAt?: number; finishedAt?: number; id: string; node: string; agent: string; lines: string[]; running: boolean; status: string; reply: string; replyBlock?: { id: string; start: number }; succeeded?: boolean; commit?: string; storageKey?: string; destination?: CompletionNotice; worktree?: string }
 
 // Runs outlive the inspector, so keep them in a module-level store keyed by node.
 const runs = new Map<string, Run>()
@@ -87,15 +87,15 @@ export function modelFor(node: KnowledgeNode) {
   return agentFor(node) === 'claude' ? (/opus/i.test(node.title) ? 'opus' : /sonnet/i.test(node.title) ? 'sonnet' : /haiku/i.test(node.title) ? 'haiku' : null) : null
 }
 
-export interface RunRequest { workspace: string; node: KnowledgeNode; agent: string; project: string; branch: string; instruction: string; model?: string; historyIndex?: string; base?: string; context?: string; draft?: boolean; sessionOnly?: boolean; storageKey?: string; destination?: Pick<CompletionNotice, 'node' | 'title' | 'agent' | 'scope' | 'component' | 'chapter'> }
+export interface RunRequest { allow?: string[]; grant?: 'network' | 'full'; workspace: string; node: KnowledgeNode; agent: string; project: string; branch: string; instruction: string; model?: string; historyIndex?: string; base?: string; context?: string; draft?: boolean; sessionOnly?: boolean; storageKey?: string; destination?: Pick<CompletionNotice, 'node' | 'title' | 'agent' | 'scope' | 'component' | 'chapter'> }
 /** Starts an agent run and tracks it so any view of the node can show its progress. */
-export async function startRun({ workspace, node, agent, project, branch, instruction, model, historyIndex, base, context, draft, sessionOnly, storageKey, destination }: RunRequest) {
+export async function startRun({ workspace, node, agent, project, branch, instruction, model, historyIndex, base, context, draft, sessionOnly, storageKey, destination, allow, grant }: RunRequest) {
   await wire()
   const key = `${workspace}/${node.id}`
   if (runs.get(key)?.running) throw new Error('Wait for the current response to finish.')
   const id = crypto.randomUUID()
   const run: Run = {
-    id, node: node.id, agent, lines: [], reply: '', running: true, status: 'Starting…', startedAt: Date.now(), storageKey, sessionOnly,
+    id, node: node.id, agent, lines: [], reply: '', running: true, status: 'Starting…', startedAt: Date.now(), storageKey, sessionOnly, instruction, allowed: allow,
     // The user's own words decide whether this is a quick answer or a change, for the time estimate.
     kind: kindOf(/Latest user message:\n([\s\S]*?)(?:\n\n|$)/.exec(instruction)?.[1] ?? instruction),
     destination: { id, workspace, ...(destination ?? { node: node.id, title: node.title, agent: AGENT_NAMES[agent] ?? agent }) },
@@ -105,7 +105,7 @@ export async function startRun({ workspace, node, agent, project, branch, instru
   version++
   listeners.forEach(listener => listener())
   try {
-    const worktree = await invoke<string>('agent_run', { run: id, agent, workspace, node: node.id, project, branch, instruction, base: base || null, context: context || null, model: model ?? modelFor(node), historyIndex: historyIndex ?? null, draft: draft ?? false })
+    const worktree = await invoke<string>('agent_run', { allow: allow ?? null, grant: grant ?? null, run: id, agent, workspace, node: node.id, project, branch, instruction, base: base || null, context: context || null, model: model ?? modelFor(node), historyIndex: historyIndex ?? null, draft: draft ?? false })
     update(key, r => ({ ...r, worktree, status: r.running ? 'Working…' : r.status }))
   } catch (e) {
     update(key, r => ({ ...r, running: false, finishedAt: Date.now(), status: String(e) }))
@@ -114,16 +114,21 @@ export async function startRun({ workspace, node, agent, project, branch, instru
 }
 const keyFor = (runId: string) => [...runs.entries()].find(([, run]) => run.id === runId)?.[0]
 let wired: Promise<unknown> | undefined
+let codexNetwork = false
 function wire() {
+  void invoke<boolean>('codex_network_allowed').then(allowed => { codexNetwork = allowed }).catch(() => undefined)
   return wired ??= Promise.all([listen<{ run: string; stream: string; line: string }>('agent-output', ({ payload }) => {
     const key = keyFor(payload.run)
     if (!key) return
     const text = readable(payload.line, payload.stream)
     const append = payload.stream === 'stdout' ? replyUpdate(payload.line, text) : undefined
-    if (!text && !append) return
+    const refusal = refusalIn(payload.line, text)
+    if (!text && !append && !refusal) return
     update(key, run => ({
       ...run,
       ...(append ? mergeReply(run, append) : {}),
+      ...(refusal?.refused ? { refused: [...new Set([...(run.refused ?? []), ...refusal.refused])] } : {}),
+      ...(refusal?.blocked && !run.blocked ? { blocked: refusal.blocked } : {}),
       lines: text ? [...run.lines, text].slice(-400) : run.lines,
     }))
   }),
@@ -137,7 +142,96 @@ function wire() {
       saveNotices([...notices, completed])
     }
     if (key) update(key, run => ({ ...run, running: false, finishedAt: Date.now(), succeeded: payload.code === 0, commit: payload.code === 0 ? payload.commit ?? undefined : undefined, status: payload.message }))
+    // Anything the AI wasn't allowed to do waits in its chat for your OK (or a dismissal).
+    const ended = key ? runs.get(key) : undefined
+    const scope = ended?.destination?.scope
+    // Variants of something you already approved for this run don't ask again.
+    const approvedPrograms = (ended?.allowed ?? []).filter(rule => rule.endsWith(':*')).map(rule => rule.slice(0, -2))
+    const stillRefused = (ended?.refused ?? []).filter(command => !ended?.allowed?.includes(command)
+      && !(programsIn(command).length > 0 && programsIn(command).every(program => approvedPrograms.includes(program))))
+    // When Codex's config already allows the internet, a failed download was the site, not the sandbox.
+    const sandboxBlock = ended?.blocked && !(ended.agent === 'codex' && codexNetwork && /internet/.test(ended.blocked))
+    if (ended && scope && (stillRefused.length || (sandboxBlock && !ended.allowed?.length))) {
+      const prompt = /Latest user message:\n([\s\S]*?)(?:\n\n|$)/.exec(ended.instruction ?? '')?.[1]?.trim() ?? ''
+      saveApprovals({ ...approvals, [scope]: { agent: ended.agent, refused: stillRefused, blocked: stillRefused.length || !sandboxBlock ? undefined : ended.blocked, prompt, at: Date.now() } })
+    }
   })])
+}
+
+/** What an AI wasn't allowed to do in a run, waiting for your OK: Claude's refused commands, or another AI's sandbox note. */
+export type PendingApproval = { agent: string; refused: string[]; blocked?: string; prompt: string; at: number }
+const approvalKey = 'bridge.pending-approvals.v1'
+let approvals: Record<string, PendingApproval> = {}
+try { approvals = JSON.parse(localStorage.getItem(approvalKey) ?? 'null') ?? {} } catch { /* none waiting */ }
+function saveApprovals(next: Record<string, PendingApproval>) {
+  approvals = next
+  try { localStorage.setItem(approvalKey, JSON.stringify(next)) } catch { /* this session only */ }
+  version++
+  listeners.forEach(listener => listener())
+}
+export const pendingApproval = (scope: string) => approvals[scope]
+export const clearApproval = (scope: string) => { if (approvals[scope]) { const { [scope]: _, ...rest } = approvals; saveApprovals(rest) } }
+
+/** Commands you've allowed for good in a project ("Always allow"), passed to every Claude run there. */
+const alwaysKey = 'bridge.always-allowed.v1'
+export function alwaysAllowed(workspace: string): string[] {
+  try { return (JSON.parse(localStorage.getItem(alwaysKey) ?? '{}') as Record<string, string[]>)[workspace] ?? [] } catch { return [] }
+}
+export function allowAlways(workspace: string, rules: string[]) {
+  try {
+    const all = JSON.parse(localStorage.getItem(alwaysKey) ?? '{}') as Record<string, string[]>
+    all[workspace] = [...new Set([...(all[workspace] ?? []), ...rules])]
+    localStorage.setItem(alwaysKey, JSON.stringify(all))
+  } catch { /* this session only */ }
+}
+/** Shell words and programs Bridge already allows: never what a refusal is really about. */
+const routine = new Set(['for', 'while', 'do', 'done', 'if', 'then', 'else', 'fi', 'in', 'test', '[', 'echo', 'printf', 'ls', 'cat', 'head', 'tail', 'wc', 'mkdir', 'cd', 'pwd', 'true', 'false', 'export', 'set', 'which', 'command', 'type', 'git', 'python3', 'python', 'node', 'npm', 'npx', 'make'])
+/**
+ * The programs a refused command line runs, so approving names them rather than one exact line (the AI rarely
+ * repeats a line word for word): "mkdir -p out && \"/Applications/Google Chrome.app/…/Google Chrome\" --headless" → that Chrome.
+ */
+export function programsIn(command: string): string[] {
+  const found: string[] = []
+  for (const part of command.split(/;|&&|\|\||\||\n|\$\(|`/)) {
+    const words = part.trim().replace(/^(?:\w+=\S+\s+)+/, '')
+    const program = (/^"([^"]+)"|^'([^']+)'|^(\S+)/.exec(words) ?? []).slice(1).find(Boolean)
+    if (!program || routine.has(program) || routine.has(program.split('/').pop() ?? '') || /^[-$({]/.test(program)) continue
+    if (!found.includes(program)) found.push(program)
+  }
+  return found
+}
+/** Programs whose any-arguments approval would be too broad: approved only as the exact line, once. */
+export const risky = new Set(['rm', 'rmdir', 'sudo', 'su', 'curl', 'wget', 'ssh', 'scp', 'rsync', 'dd', 'chmod', 'chown', 'kill', 'killall', 'pkill', 'osascript', 'security', 'launchctl', 'defaults', 'diskutil', 'mv', 'git push', 'gh', 'open'])
+export const isRisky = (program: string) => risky.has(program.split('/').pop() ?? program)
+/** A program's display name: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" → "Google Chrome". */
+export const programName = (program: string) => program.split('/').pop() ?? program
+/** "sips" → "sips:*": the program with any arguments, for approvals. */
+export const programRule = (program: string) => `${program}:*`
+
+/** Refusals in one line of a run: Claude's result lists the commands it was denied; the others say so in words. */
+/** Codex wraps every command in a shell: "/bin/zsh -lc 'curl …'" → "curl …". */
+export const unwrapShell = (command: string) => command.trim().replace(/^(?:\/bin\/)?(?:zsh|bash|sh) -l?c (['"])([\s\S]*)\1$/, '$2')
+
+export function refusalIn(line: string, text: string): { refused?: string[]; blocked?: string } | undefined {
+  try {
+    const event = JSON.parse(line)
+    // Codex: its sandbox cuts the network off silently, so a network command that fails (often with no output) means blocked.
+    const item = event?.item ?? event?.msg
+    if (item && /command_?execution/i.test(String(item.type ?? '')) && /completed/.test(String(event.type ?? '')) && (item.status === 'failed' || Number(item.exit_code ?? 0) !== 0)) {
+      const command = unwrapShell(Array.isArray(item.command) ? String(item.command.at(-1) ?? '') : String(item.command ?? ''))
+      const output = String(item.aggregated_output ?? '')
+      if (/could not resolve host|network is unreachable|connection (?:refused|timed out)|operation not permitted|sandbox/i.test(output)
+        || (!output.trim() && /\b(?:curl|wget|pip3? install|npm (?:install|i)\b|git (?:clone|fetch|pull|push)|brew install|https?:\/\/)/i.test(command)))
+        return { blocked: `${command.slice(0, 80)} couldn't reach the internet` }
+    }
+    if (event?.type === 'result' && Array.isArray(event.permission_denials) && event.permission_denials.length) {
+      const refused = event.permission_denials.map((d: { tool_name?: string; tool_input?: { command?: string } }) => d.tool_input?.command ?? d.tool_name ?? '').filter(Boolean)
+      return refused.length ? { refused } : undefined
+    }
+  } catch { /* not JSON */ }
+  const said = text.replace(/^[→!✓]\s*/, '')
+  if (/operation not permitted|sandbox(?:ed)? (?:denied|blocked|prevent|restrict)|network access is (?:disabled|restricted|blocked)|could not resolve host|requires? (?:your )?approval|needs? (?:your )?approval|not allowed to run/i.test(said)) return { blocked: said.slice(0, 200) }
+  return undefined
 }
 
 type ReplyUpdate = { kind: 'start' | 'delta' | 'snapshot' | 'result'; text: string; id?: string }
@@ -211,7 +305,7 @@ export function readable(line: string, stream: string): string {
   if (event.type === 'result') return `✓ ${event.result ?? event.subtype ?? 'done'}`
   const item = event.item ?? event.msg
   if (item?.type === 'agent_message') return item.text ?? item.message ?? ''
-  if (item?.type === 'command_execution' && event.type === 'item.started') return `→ ${item.command}`
+  if (item?.type === 'command_execution' && event.type === 'item.started') return `→ Bash ${unwrapShell(String(item.command ?? ''))}`
   if (item?.type === 'file_change' && event.type === 'item.completed') return `→ edited ${(item.changes ?? []).map((c: any) => c.path).join(', ')}`
   if (event.type === 'error' || event.type === 'turn.failed') return `! ${event.message ?? event.error?.message ?? 'error'}`
   return ''
@@ -339,7 +433,7 @@ export function RunProgress({ graph, node, storageKey }: { graph: Graph; node: K
     {error && <p className="error" role="alert">{error}</p>}
     {(run.running || justFinished) && run.startedAt
       ? <RunEstimate startedAt={run.startedAt} finishedAt={run.running ? undefined : run.finishedAt ?? Date.now()} who={who} agent={run.agent} kind={run.kind ?? 'change'}
-        steps={steps.length} step={stepLabel(steps.at(-1))?.slice(0, 140)} stop={run.running ? stop : undefined} />
+        steps={steps.length} step={stepLabel(steps.at(-1))?.slice(0, 140)} stop={run.running ? stop : undefined} log={steps} />
       : <div className={`run-done${done.ok ? '' : ' failed'}`}>
         {done.ok ? <Check size={13} /> : <TriangleAlert size={13} />}
         <span>{done.text}{done.took && <span className="run-took"> · {done.took}</span>}</span>

@@ -6,6 +6,7 @@ import { useEffect, useId, useState, type FormEvent } from 'react'
 import { api, arrange, id, makeNode, type Graph, type Workspace } from './model'
 import { cardSize } from './VersionPreview'
 import { LocalSetup } from './LocalSetup'
+import { SAMPLE_ID, keepSample, sampleKept } from './sampleProject'
 import { SetupCheck } from './SetupCheck'
 import { ago } from './ProjectsHome'
 
@@ -144,8 +145,23 @@ export function StartScreen({ workspaces, initial, current, open, created, close
       open(saved.id)
     } catch (e) { setError(String(e)) } finally { setWorking(false) }
   }
-  const projects = workspaces.filter(w => !w.error && !w.sample)
-  const sample = workspaces.find(w => w.id === 'startup-ideas' && w.sample && !w.error)
+  // The sample is offered on first open only. Opened, it becomes a project like yours; skipped, it's removed.
+  const kept = sampleKept()
+  const projects = workspaces.filter(w => !w.error && (!w.sample || (kept && w.id === SAMPLE_ID)))
+  // The sample gets a small real website of its own, so prompts, charts and previews work as in your projects.
+  async function startSample(sampleId: string) {
+    setWorking(true); setError('')
+    try {
+      const graph = await api.load(sampleId)
+      if (!graph.projects.length) {
+        const path = await invoke<string>('sample_project_folder')
+        await api.save({ ...graph, projects: [{ id: id(), name: 'Personal Website', path, repository: '' }] }, 'Linked the sample website')
+      }
+      keepSample()
+      open(sampleId)
+    } catch (e) { setError(String(e)) } finally { setWorking(false) }
+  }
+  const sample = kept ? undefined : workspaces.find(w => w.id === SAMPLE_ID && w.sample && !w.error)
   return <div className="start-screen">
     <div className="start-drag" data-tauri-drag-region />
     <div className="start-glow" aria-hidden />
@@ -153,8 +169,6 @@ export function StartScreen({ workspaces, initial, current, open, created, close
       <div className="start-mark"><img src={thoughtWebIcon} alt="" /></div>
       <h1>Bridge</h1>
       <p className="start-tagline">Memory for big AI projects. Bridge remembers what you tried and what came of it, so you can pick up where you left off.</p>
-      {/* The diagram explains the idea to new users; once you have projects, they come first. */}
-      {!projects.length && <Flow />}
       <div className="start-choices">
         {projects.length > 0 && <section className="start-projects" aria-label="Your projects">
           {projects.slice(0, 4).map((w, i) => <button key={w.id} type="button" className={`start-project${i === 0 ? ' first' : ''}`} onClick={() => open(w.id)}>
@@ -166,9 +180,9 @@ export function StartScreen({ workspaces, initial, current, open, created, close
           </button>)}
           {projects.length > 4 || allProjects ? <button type="button" className="start-all" onClick={() => allProjects ? allProjects() : setStep('open')}>All {projects.length} projects <ArrowRight size={12} /></button> : null}
         </section>}
-        {sample && <button type="button" className="start-card" onClick={() => open(sample.id)}>
+        {sample && <button type="button" className="start-card" disabled={working} onClick={() => void startSample(sample.id)}>
           <span className="start-card-icon"><FolderOpen size={18} /></span>
-          <span><strong>Try a sample project</strong><small>Find a saved decision and open its source. No AI setup needed.</small></span>
+          <span><strong>Start with a sample: Personal Website</strong><small>A made-up project to explore first. Start your own instead and it goes away.</small></span>
           <ArrowRight size={16} />
         </button>}
         <div className="start-pair">
@@ -182,6 +196,7 @@ export function StartScreen({ workspaces, initial, current, open, created, close
           </button>
         </div>
       </div>
+      {error && step === 'home' && <p className="error" role="alert">{error}</p>}
       <SetupCheck />
       <LocalSetup />
       <div className="start-links">
@@ -253,24 +268,6 @@ export function StartScreen({ workspaces, initial, current, open, created, close
     </form>}
 
   </div>
-}
-
-/** A small picture of the loop: a starting point, ideas tried from it, and the ones kept and ruled out. */
-function Flow() {
-  const card = (x: number, y: number, w: number, tone: string, text: string) => <g>
-    <rect x={x} y={y} width={w} height={34} rx={9} fill="#17171b" stroke="rgba(255,255,255,.1)" />
-    <circle cx={x + 14} cy={y + 17} r={4} fill={tone} />
-    <text x={x + 26} y={y + 21.5} fill="#b4b4bd" fontSize={11.5} fontWeight={500}>{text}</text>
-  </g>
-  const line = (d: string) => <path d={d} fill="none" stroke="#3a3a44" strokeWidth={1.25} />
-  return <svg className="start-flow" viewBox="0 0 640 150" role="img" aria-label="A starting point, ideas tested from it, one ruled out and one kept, and the next idea tried from the kept one">
-    {line('M128 75 H160 M160 75 V27 H194 M160 75 V123 H194')}
-    {line('M348 27 H400')}
-    {card(14, 58, 114, '#60a5fa', 'Starting point')}
-    {card(194, 10, 154, '#4ade80', 'Volume filter · kept')}
-    {card(194, 106, 154, '#6b6b76', 'Wider stop · ruled out')}
-    {card(400, 10, 170, '#a78bfa', 'Volume + cooldown · running')}
-  </svg>
 }
 
 /** An install step for a tool's command-line agent, with the command ready to copy. */

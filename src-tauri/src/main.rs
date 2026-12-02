@@ -9,6 +9,7 @@ mod local;
 mod memory;
 mod outside;
 mod setup;
+mod github;
 mod files;
 mod publish;
 mod checkpoints;
@@ -176,13 +177,13 @@ fn main() {
             local::local_answer,
             local::local_project_map,
             local::local_unstick,
-            local::local_open_questions,
+            local::local_open_questions, local::local_try_asking,
             models::ai_models,
             publish::draft_state,
             checkpoints::project_checkpoints,
             outside::outside_state,
             outside::update_from_outside,
-            outside::ensure_project_conventions, setup::setup_check, setup::install_git,
+            outside::ensure_project_conventions, setup::setup_check, setup::install_git, usage::claude_sign_in, project::sample_project_folder, agents::codex_network_allowed, github::github_account, github::github_state, github::github_sign_in, github::github_connect, github::github_create,
             checkpoints::project_checkout_history,
             checkpoints::checkout_pending_push,
             checkpoints::push_checkout,

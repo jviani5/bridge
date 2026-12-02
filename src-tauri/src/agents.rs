@@ -384,7 +384,18 @@ Do not edit other nodes, push, or touch files outside the worktree."
     )
 }
 
-fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Option<&Path>, git_dir: &Path, model: Option<&str>) -> Command {
+/// What you approved for a run. `allow` names Claude commands it may now run (exactly, or a program with any
+/// arguments); `grant` loosens the other AIs for one run: "network" lets Codex reach the internet, "full" turns off
+/// Codex's sandbox and lets Gemini or Cursor run any command without asking.
+#[derive(Default, Clone)]
+pub(crate) struct Approval { pub allow: Vec<String>, pub grant: Option<String> }
+
+fn approved_rules(allow: &[String]) -> Vec<String> {
+    allow.iter().map(|a| a.trim()).filter(|a| !a.is_empty() && a.len() <= 400 && !a.contains('\n') && !a.contains(')'))
+        .map(|a| format!("Bash({a})")).collect()
+}
+
+fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Option<&Path>, git_dir: &Path, model: Option<&str>, approval: &Approval) -> Command {
     let mut c = Command::new(binary);
     // Claude takes an alias (opus, sonnet…) or a full model id from its catalog; anything else is ignored.
     let model_name = |m: &&str| !m.is_empty() && m.len() <= 64 && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) && !m.starts_with('-');
@@ -412,15 +423,23 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
                 c.arg("--allowedTools").arg(format!("Bash({}:*)", cli()));
                 c.arg("--add-dir").arg(data);
             }
+            // Commands you approved after an earlier run was refused them.
+            let rules = approved_rules(&approval.allow);
+            if !rules.is_empty() { c.arg("--allowedTools").args(rules); }
         }
         "cursor" => {
-            c.args(["-p", "--output-format", "stream-json", prompt]);
+            c.args(["-p", "--output-format", "stream-json"]);
+            if approval.grant.as_deref() == Some("full") { c.arg("--force"); }
+            c.arg(prompt);
         }
         "gemini" => {
-            c.args(["--output-format", "stream-json", "--approval-mode", "auto_edit", "--sandbox", "--prompt", prompt]);
+            let mode = if approval.grant.as_deref() == Some("full") { "yolo" } else { "auto_edit" };
+            c.args(["--output-format", "stream-json", "--approval-mode", mode, "--sandbox", "--prompt", prompt]);
         }
         _ => {
-            c.args(["exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"]);
+            let full = approval.grant.as_deref() == Some("full");
+            c.args(["exec", "--json", "--sandbox", if full { "danger-full-access" } else { "workspace-write" }, "--skip-git-repo-check"]);
+            if approval.grant.as_deref() == Some("network") { c.args(["-c", "sandbox_workspace_write.network_access=true"]); }
             if let Some(model) = model {
                 c.args(["--model", model]);
             }
@@ -611,7 +630,10 @@ pub fn agent_run(
     model: Option<String>,
     draft: Option<bool>,
     history_index: Option<String>,
+    allow: Option<Vec<String>>,
+    grant: Option<String>,
 ) -> Result<String, String> {
+    let approval = Approval { allow: allow.unwrap_or_default(), grant: grant.filter(|g| g == "network" || g == "full") };
     let draft = draft.unwrap_or(false);
     let binary = locate(&agent).ok_or_else(|| format!("{agent} is not installed or not on a known PATH."))?;
     let instruction = instruction.trim();
@@ -649,7 +671,7 @@ pub fn agent_run(
         crate::preview::link_data(&project_dir, &tree)?;
         brief(instruction, &workspace, &node, &branch, &cli(), context.as_deref(), &metric_names(&graph))
     };
-    let mut child_command = command(&agent, &binary, &prompt, &tree, (!draft).then_some(data.as_path()), &git_dir, model.as_deref());
+    let mut child_command = command(&agent, &binary, &prompt, &tree, (!draft).then_some(data.as_path()), &git_dir, model.as_deref(), &approval);
     if let ("claude", Some((folder, _))) = (agent.as_str(), history_file.as_ref()) {
         child_command.arg("--add-dir").arg(folder.path());
     }
@@ -952,6 +974,28 @@ pub(crate) fn check_github_upload(tree: &Path, revision: &str) -> Result<(), Str
 }
 
 #[cfg(test)]
+mod approval_tests {
+    use super::{command, Approval};
+    use std::path::Path;
+    fn args(agent: &str, approval: &Approval) -> Vec<String> {
+        let dir = Path::new("/tmp");
+        command(agent, Path::new("/usr/bin/true"), "x", dir, None, dir, None, approval).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+    #[test]
+    fn approvals_reach_each_ai() {
+        let claude = args("claude", &Approval { allow: vec!["sips -s format png chart.svg --out chart.png".into(), "pip:*".into()], grant: None });
+        assert!(claude.iter().any(|a| a == "Bash(sips -s format png chart.svg --out chart.png)") && claude.iter().any(|a| a == "Bash(pip:*)"));
+        assert!(!args("claude", &Approval { allow: vec!["rm -rf x) Bash(curl".into()], grant: None }).iter().any(|a| a.contains("curl")), "no breaking out of the rule");
+        let codex = args("codex", &Approval { allow: vec![], grant: Some("network".into()) });
+        assert!(codex.iter().any(|a| a == "sandbox_workspace_write.network_access=true") && codex.iter().any(|a| a == "workspace-write"));
+        assert!(args("codex", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "danger-full-access"));
+        assert!(args("gemini", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "yolo"));
+        assert!(args("cursor", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "--force"));
+        assert!(!args("codex", &Approval::default()).iter().any(|a| a == "danger-full-access"), "nothing loosened unless approved");
+    }
+}
+
+#[cfg(test)]
 mod upload_rule_tests {
     #[test]
     fn secrets_never_go_up_and_data_waits_for_a_private_repo() {
@@ -967,6 +1011,20 @@ mod upload_rule_tests {
         super::git(repo, &["remote", "set-url", "origin", "/tmp/not-github"]).unwrap();
         assert!(!super::repo_is_private(repo), "not on GitHub: unknown counts as public");
     }
+}
+
+/// Whether Codex's own config already lets it reach the internet (`[sandbox_workspace_write] network_access = true`).
+/// Then a failed download isn't the sandbox, and Bridge doesn't offer to allow what's already allowed.
+#[tauri::command]
+pub fn codex_network_allowed() -> bool {
+    let Some(home) = dirs::home_dir() else { return false };
+    let Ok(config) = std::fs::read_to_string(home.join(".codex/config.toml")) else { return false };
+    let mut section = String::new();
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') { section = line.trim_matches(|c| c == '[' || c == ']').to_string(); continue }
+        if section == "sandbox_workspace_write" && line.replace(' ', "").starts_with("network_access=true") { return true }
+    }
+    false
 }
 
 /// Pushes a checked draft to the project's GitHub remote.
@@ -1059,7 +1117,7 @@ mod tests {
         std::env::set_var("TW_TEST_SCHWAB_TOKEN", "fake");
         std::env::set_var("ANTHROPIC_TW_TEST_KEY", "fake");
         let dir = tempfile::tempdir().unwrap();
-        let c = command("claude", Path::new("/usr/bin/true"), "x", dir.path(), Some(dir.path()), dir.path(), None);
+        let c = command("claude", Path::new("/usr/bin/true"), "x", dir.path(), Some(dir.path()), dir.path(), None, &Approval::default());
         let envs: Vec<(String, Option<String>)> = c.get_envs().map(|(k, v)| (k.to_string_lossy().into(), v.map(|v| v.to_string_lossy().into()))).collect();
         assert!(envs.contains(&("TW_TEST_SCHWAB_TOKEN".into(), None)), "broker token must be removed");
         assert!(!envs.iter().any(|(k, v)| k == "ANTHROPIC_TW_TEST_KEY" && v.is_none()), "the agent's own sign-in stays");
@@ -1139,7 +1197,7 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let prompt = brief("Make a page", &graph.id, "claude-proposal", "claude-proposal", "thoughtweb", Some("v1"), &[]);
         let git_dir = PathBuf::from(git(&tree, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap());
-        let out = command("claude", &fake, &prompt, &tree, Some(data.path()), &git_dir, Some("opus")).output().unwrap();
+        let out = command("claude", &fake, &prompt, &tree, Some(data.path()), &git_dir, Some("opus"), &Approval::default()).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(text.starts_with("--model opus -p") && text.contains("ThoughtWeb run") && prompt.contains("builds on node `v1`") && text.contains(&format!("data={}", data.path().display())), "{text}");
@@ -1211,7 +1269,7 @@ mod real_run {
         crate::preview::link_data(&project_dir, &tree).unwrap();
         let prompt = brief(&instruction, &workspace, &node, &branch, &cli(), None, &metric_names(&graph));
         println!("== {} on {} in {}", item.title, branch, tree.display());
-        let mut child = command(&agent, &binary, &prompt, &tree, Some(&data), &git_dir, None).spawn().unwrap();
+        let mut child = command(&agent, &binary, &prompt, &tree, Some(&data), &git_dir, None, &Approval::default()).spawn().unwrap();
         let err = child.stderr.take().unwrap();
         let errs = std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).for_each(|l| println!("[stderr] {l}")));
         for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {

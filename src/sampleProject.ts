@@ -1,14 +1,22 @@
 import type { ProjectMap } from './Components'
 
-// A static overview lets first-time users explore the fictional workspace offline.
+// A static overview, so the fictional sample can be explored before the local AI is set up.
+export const SAMPLE_ID = 'personal-website'
+const CHOICE = 'bridge.sample-kept.v1'
+/** Whether you started with the sample: then it stays and is listed like your own projects. */
+export const sampleKept = () => { try { return localStorage.getItem(CHOICE) === '1' } catch { return false } }
+export const keepSample = () => { try { localStorage.setItem(CHOICE, '1') } catch { /* optional */ } }
 export const sampleProjectMap: ProjectMap = {
-  at: '2026-11-20T12:00:00Z',
-  overview: 'Explore two fictional product ideas for teams working offline. Field Notes narrowed its focus to equipment inspection teams [1]. Customer interviews are planned to learn when teams lose track of equipment [2].',
-  sources: ['version:field-v2', 'note:interviews'],
+  at: '2026-11-26T12:00:00Z',
+  overview: 'Personal Website is a portfolio site built to show projects and writing to people deciding whether to get in touch [1]. It has a page for each project and a Markdown blog, and the latest version made images smaller and faster: page weight went from 1.9 MB to 0.6 MB and Lighthouse performance from 72 to 96 [2] [3]. It follows the system’s dark mode with CSS only, after a toggle was tried and dropped [4]. Still open: whether a short note under the email link is enough for people who prefer a form [5].',
+  sources: ['version:site-v1', 'version:site-v2', 'version:faster-images', 'note:dark-mode', 'note:contact'],
   components: [
-    { id: 'field-notes', name: 'Field Notes', summary: 'The product direction and its first pivot.', items: ['version:field-v2'] },
-    { id: 'customer-research', name: 'Customer research', summary: 'Questions to ask teams about shared equipment.', items: ['note:interviews'] },
+    { id: 'pages', name: 'Pages', summary: 'The portfolio, a page for each project, and the blog.', items: ['version:site-v1', 'version:site-v2'] },
+    { id: 'performance', name: 'Performance', summary: 'Image sizes and page weight, measured with Lighthouse.', items: ['version:faster-images'] },
+    { id: 'design', name: 'Design', summary: 'Dark mode follows the system setting, without a toggle.', items: ['note:dark-mode'] },
+    { id: 'contact', name: 'Contact', summary: 'An email link instead of a form.', items: ['note:contact'] },
   ],
   moves: {},
-  questions: [],
+  asks: ['What made the site faster?', 'Why did we drop the dark mode toggle?', 'Did we build a contact form?'],
+  questions: [{ id: 'sample-contact', text: 'Is a short note under the email link enough for people who prefer a form?', component: 'contact', status: 'open', at: '2026-11-26T12:00:00Z' }],
 }

@@ -69,6 +69,23 @@ function ChatImage({ workspace, draft, source, alt }: { workspace: string; draft
   </span>
 }
 
+/** An HTML visual (how a page looks) shown live in the chat, in a sandbox, with Open and Save under it. */
+function HtmlVisual({ path, label }: { path: string; label?: string }) {
+  const { workspace, draft } = useContext(DraftContext)
+  const [url, setUrl] = useState<string>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    void invoke<string>('draft_visual_preview', { workspace, draft, path }).then(next => { if (active) setUrl(next) }).catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [workspace, draft, path])
+  return <span className="visual-output">
+    {url ? <iframe className="chat-page" src={url} sandbox="allow-scripts" title={label || path.split('/').at(-1) || 'Page preview'} loading="lazy" />
+      : <span className="chat-visual chat-image-status">{failed ? 'Preview unavailable' : 'Loading preview…'}</span>}
+    <VisualActions draft={draft} path={path} html label={label} />
+  </span>
+}
+
 const DraftContext = createContext<{ workspace: string; draft: string; streaming?: boolean; openHistory?: (id: string) => void; openVisual?: (file: VisualSource) => void; saveVisual?: (file: VisualSource, version?: string) => void; suggestVersion?: (file: VisualSource) => { id: string; title: string } | undefined }>({ workspace: '', draft: '' })
 const chartPath = /\.(?:png|jpe?g|gif|webp|svg|html?)$/i
 const localLink = (url: string) => url.startsWith('file:///') || (!/^[a-z][a-z0-9+.-]*:/i.test(url) && !url.startsWith('//'))
@@ -90,7 +107,7 @@ const markdownComponents: Components = {
     const match = /^#bridge-history-([a-zA-Z0-9_-]+)$/.exec(href ?? '')
     if (match && openHistory) return <button className="text-link" onClick={() => openHistory(match[1])}>{children}</button>
     if (href && localLink(href) && /\.html?$/i.test(href)) {
-      try { return <VisualActions draft={draft} path={decodeURIComponent(href.replace(/^file:\/\//, ''))} html label={typeof children === 'string' ? children : undefined} /> }
+      try { return <HtmlVisual path={decodeURIComponent(href.replace(/^file:\/\//, ''))} label={typeof children === 'string' ? children : undefined} /> }
       catch { return <span>Visual path unavailable</span> }
     }
     if (href && localLink(href) && chartPath.test(href)) {
@@ -113,10 +130,11 @@ const chatUrlTransform = (url: string, key: string) =>
 function splitMetrics(text: string) {
   const metrics: { name: string; value: string; unit: string; label?: string }[] = []
   // A short line right above a METRIC line ("Six exams") labels that number; it goes with the chip, not the text.
-  const rest = text.replace(/(?:^(?![ \t]*`?METRIC)[ \t]*([^\n`#*|]{1,40}?)[ \t]*\n)?^\s*`?METRIC\s+([^=\n]+?)=(-?[\d.,]+)(?:;([^;\n`]*))?(?:;(?:higher|lower))?`?\s*$/gm,
-    (_line, label: string | undefined, name: string, value: string, unit?: string) => {
+  const rest = text.replace(/(?:^(?![ \t]*`?METRIC)[ \t]*([^\n`#*|]{1,40}?)[ \t]*\n)?^\s*`?METRIC\s+([^=\n]+?)=(-?[\d.,]+)(?:;([^;\n`(]*?))?(?:;(?:higher|lower))?\s*(?:\(([^)\n]{1,30})\))?`?\s*$/gm,
+    (_line, label: string | undefined, name: string, value: string, unit?: string, tag?: string) => {
       const short = label && label.trim().split(/\s+/).length <= 5 && !/[.:!?]$/.test(label.trim()) ? label.trim() : undefined
-      metrics.push({ name: name.trim(), value, unit: (unit ?? '').trim(), label: short })
+      // "METRIC score=71;score;higher (v1)": the bracketed tag names which version the number is for.
+      metrics.push({ name: name.trim(), value, unit: (unit ?? '').trim(), label: short ?? tag?.trim() })
       return short || !label ? '' : `${label}\n`
     }).replace(/```[a-z]*\s*```/g, '').replace(/\n{3,}/g, '\n\n')
   return { metrics, rest }

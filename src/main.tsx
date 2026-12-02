@@ -1,5 +1,5 @@
-import { sampleProjectMap } from './sampleProject'
-import { ComponentHistory, ProjectOverview, componentItems, fileNewRecords, sameComponent, filedComponent, closestComponent, matchPromptComponent, makeProjectMap, mapMarkdown, unmapped, type ProjectMap, type OpenQuestion } from './Components'
+import { SAMPLE_ID, sampleKept, sampleProjectMap } from './sampleProject'
+import { ComponentHistory, ProjectOverview, componentItems, makeAsks, fileNewRecords, sameComponent, filedComponent, closestComponent, matchPromptComponent, makeProjectMap, mapMarkdown, unmapped, type ProjectMap, type OpenQuestion } from './Components'
 import { keepByHand, shouldKeep, useRetention } from './retention'
 import { evidenceMarkdown, readMemory, savedThread, threadMarkdown, writeMemory } from './memoryFiles'
 import { ProjectsHome } from './ProjectsHome'
@@ -19,7 +19,7 @@ import type { ProgressRecord } from './Progress'
 import { ConversationScroll } from './ConversationScroll'
 import { formatMetric } from './Metrics'
 import { UsageBars } from './UsageBars'
-import { RunProgress, agentRun, completionNotices, dismissCompletion, listAgents, runningNodes, startRun, useRuns, type AgentInfo, type CompletionNotice } from './AgentPanel'
+import { RunProgress, agentRun, completionNotices, dismissCompletion, listAgents, runningNodes, startRun, useRuns, type AgentInfo, type CompletionNotice , pendingApproval, clearApproval, alwaysAllowed, allowAlways} from './AgentPanel'
 import { Composer, targetsFor, type AiModels, type Target } from './Composer'
 import { PromptStack, currentLink, currentSetup, inCurrentSetup, type PromptCard } from './Experiment'
 import { StartScreen } from './StartScreen'
@@ -28,6 +28,9 @@ import { FormDialog, IconButton, type Form } from './ui'
 import { buildMemoryInstruction, projectContext, versionMemory, type MemoryEntry } from './projectMemory'
 import { embedNow, localJob, localModelReady, similarity, startLocalModel, useLocalModel } from './localModel'
 import { LocalBusy } from './LocalSetup'
+import { GitHubSetup } from './GitHubSetup'
+import { ApprovalBar, approvalFor } from './Approvals'
+import { SetupGate } from './SetupGate'
 import { OutsideUpdate, type OutsideState, type OutsideTurn } from './OutsideUpdate'
 import { BringBackCard, bringBackQuery } from './BringBack'
 import { ChatHistory, type GroupAction, GROUPING, chapterViews, continuesChapter, regroup, earlierVersions, loadActive, loadThreads, metricsIn, saveActive, saveThreads, threadNode, threadReplyKey, threadTurns, withoutSessionPrompt, type HistoryEntry, type Thread } from './Chat'
@@ -64,11 +67,12 @@ const wantsVisual = (text: string) => /\b(?:show|chart|plot|graph|visuali[sz]e|d
   && !/^\s*(?:what|why|how|which|is|are|does|do)\b[^?]*\?\s*$/i.test(text)
 const visualBrief = [
   'This message asks for a visual. Make it from the project\'s own code and data, not from memory:',
-  'write a short script, run it, and save one clear chart as a PNG under .bridge/visuals/ with a descriptive file name',
+  'write a short script, run it, and save one clear chart as a PNG under .bridge/visuals/ with a descriptive file name (an SVG is fine if PNG tools aren\'t available)',
   '(axes labeled with units, each version named in the legend, the date range in the title).',
   'To compare versions, run each version\'s code from Git (for example in a temporary worktree or with git show <commit>:<file>) on the same data.',
   '"Last week" means the most recent five trading days in the project\'s data.',
-  'Embed the chart in your reply with Markdown image syntax and its relative path, say in one or two sentences what it shows, and verify that the PNG actually exists before linking it. Bridge saves the generated files.',
+  'Embed the chart in your reply with Markdown image syntax and its relative path, say in one or two sentences what it shows, and verify that the file actually exists before linking it. Bridge saves the generated files.',
+  'To show how a web page or interface looks, don\'t draw it: save the page itself as one self-contained HTML file under .bridge/visuals/ (CSS inlined, images inlined or left out) and link it as a normal Markdown link, like [Homepage](.bridge/visuals/homepage.html). Bridge shows it live in the chat.',
 ].join(' ')
 
 type CheckoutPush = { repository: string; branch: string; commit: string; base: string; count: number }
@@ -103,7 +107,7 @@ function App() {
   const [maps, setMaps] = useState<Record<string, ProjectMap>>({})
   const [mapping, setMapping] = useState<string | null>(null)
   const [mapError, setMapError] = useState('')
-  const demo = graph?.sample && graph.id === 'startup-ideas'
+  const demo = graph?.sample && graph.id === SAMPLE_ID
   const demoMap: ProjectMap | undefined = demo ? sampleProjectMap : undefined
   const projectMap = graph ? maps[graph.id] ?? demoMap : undefined
   // When each project was last opened: the overview lists what was saved since the previous visit.
@@ -183,7 +187,9 @@ function App() {
         if (canceled || generation.current !== epoch || writing.current) return
         setWorkspaces(list)
         const row = list.find(item => item.id === active.current)
-        if (!row) { if (active.current || list.length) switchWorkspace(list[0]?.id ?? null); return }
+        // Never fall back to a fictional sample: open one of your own projects, or stay on the start screen.
+        const own = list.find(item => !item.sample && !item.error)
+        if (!row) { if (own) switchWorkspace(own.id); else if (active.current) { switchWorkspace(null); setStart({}) } return }
         if (row.error) { setSyncError(row.error); return }
         if (!snapshot.current || snapshot.current.revision !== row.revision) {
           const fresh = await api.load(row.id)
@@ -219,6 +225,12 @@ function App() {
     setForm({ title: 'Rename project', action: 'Save name', fields: [{ key: 'name', label: 'Name', value: base.name, max: 100 }],
       submit: ({ name }) => commit({ ...base, name }, 'Renamed workspace') })
   }
+  // Starting your own project without opening the sample removes it: it was offered for the first open only.
+  function dropUnchosenSample() {
+    const row = workspaces.find(w => w.id === SAMPLE_ID && w.sample)
+    if (!row || sampleKept()) return
+    void api.load(row.id).then(sample => api.archive(sample)).then(() => setWorkspaces(current => current.filter(w => w.id !== row.id))).catch(() => undefined)
+  }
   function archiveWorkspace(base: Graph) {
     const project = base.projects[0]
     setForm({ title: `Remove ${base.name}?`, action: 'Remove project', danger: true,
@@ -227,7 +239,8 @@ function App() {
         await api.archive(base)
         const rest = workspaces.filter(row => row.id !== base.id)
         setWorkspaces(rest)
-        if (workspace === base.id) { if (rest.length) switchWorkspace(rest[0].id); else { switchWorkspace(null); setStart({}) } }
+        const next = rest.find(row => !row.sample)
+        if (workspace === base.id) { if (next) switchWorkspace(next.id); else { switchWorkspace(null); setStart({}) } }
         toast.success(`${base.name} removed`, { description: 'Restore it with: bridge restore-archive' })
       } })
   }
@@ -798,7 +811,7 @@ function App() {
     return { run, turns, commit: run?.commit ?? t.commit }
   }
   /** Sends a message, filing it into the current group or starting a new one. */
-  async function sendToThread(idea: string, chosen: Target, related: Related[] = []): Promise<boolean> {
+  async function sendToThread(idea: string, chosen: Target, related: Related[] = [], approval?: { allow?: string[]; grant?: 'network' | 'full' }): Promise<boolean> {
     const g = snapshot.current
     if (!g || g.id !== graph?.id) return false
     const project = thread?.project ?? g.projects[0]?.id
@@ -905,7 +918,9 @@ function App() {
       if (question) {
         setQuestionRuns(current => ({ ...current, [next.id]: { workspace: g.id, name: g.name, question, storageKey: threadReplyKey(next), chapter: chapter.id } }))
       }
-      await startRun({ workspace: g.id, node: threadNode(next), agent: chosen.agent, model: chosen.model, historyIndex, project, branch: `draft/${next.id}`, instruction, base: next.base, draft: true,
+      // Claude also gets the commands you've allowed for good in this project.
+      const allow = chosen.agent === 'claude' ? [...alwaysAllowed(g.id), ...(approval?.allow ?? [])] : []
+      await startRun({ allow, grant: approval?.grant, workspace: g.id, node: threadNode(next), agent: chosen.agent, model: chosen.model, historyIndex, project, branch: `draft/${next.id}`, instruction, base: next.base, draft: true,
         sessionOnly: true, storageKey: threadReplyKey(next), destination: { node: null, title: g.name, agent: chosen.label, scope: `thread:${next.id}`, component: part?.id ?? null, chapter: chapter.id } })
       if (evidence) setChatEvidence(current => current?.record === evidence ? undefined : current)
       if (question) setPrefill(undefined)
@@ -1283,7 +1298,8 @@ function App() {
   // The sidebar, sorted like Claude Code's sessions: pinned, then most recent activity.
   const lastActivity = (workspaceId: string) => Math.max(activity[workspaceId] ?? 0,
     ...Object.values(threads).filter(t => t.workspace === workspaceId).map(t => Date.parse(t.promptAt ?? t.chapters.at(-1)?.at ?? t.created) || 0))
-  const rows = workspaces.map(row => ({ row, at: lastActivity(row.id), working: runningNodes(row.id).size > 0 }))
+  // Fictional samples aren't your projects: they stay out of the lists unless one is open (via "Try a sample project").
+  const rows = workspaces.filter(row => !row.sample || row.id === graph?.id || (row.id === SAMPLE_ID && sampleKept())).map(row => ({ row, at: lastActivity(row.id), working: runningNodes(row.id).size > 0 }))
     .sort((a, b) => b.at - a.at || a.row.name.localeCompare(b.row.name))
   const pinnedRows = rows.filter(r => pinned.includes(r.row.id))
   const recentRows = rows.filter(r => !pinned.includes(r.row.id))
@@ -1357,13 +1373,23 @@ function App() {
 
   // Until git answers for this folder (after launch, or while macOS asks for folder access) the sidebar says it's checking.
   const [remote, setRemote] = useState<{ path: string; name?: string; url?: string } | null>(null)
+  const [githubSetup, setGithubSetup] = useState(false)
+  const [remoteCheck, setRemoteCheck] = useState(0)
+  // A project with a folder but no GitHub repository is offered the GitHub setup once, when it's first opened.
+  useEffect(() => {
+    if (!graph || graph.sample || !projectPath || remote?.path !== projectPath || remote.url) return
+    const offered = read<string[]>('bridge.github-offered.v1', [])
+    if (offered.includes(graph.id)) return
+    write('bridge.github-offered.v1', [...offered, graph.id])
+    setGithubSetup(true)
+  }, [graph?.id, projectPath, remote])
   useEffect(() => {
     if (!projectPath) { setRemote(null); return }
     let live = true
     void invoke<{ name: string; url: string } | null>('project_remote', { path: projectPath })
       .then(r => { if (live) setRemote({ path: projectPath, ...r }) }).catch(() => { if (live) setRemote({ path: projectPath }) })
     return () => { live = false }
-  }, [projectPath])
+  }, [projectPath, remoteCheck])
   // Where a new chat starts: the newest version in the current setup, else the newest version.
   const startingPoint = (() => {
     if (!graph) return ''
@@ -1433,6 +1459,17 @@ function App() {
     }
   }
   const ready = localModelReady()
+  // Overviews written before "Try asking" existed get their questions once, without rewriting the overview.
+  const askedFor = useRef(new Set<string>())
+  useEffect(() => {
+    if (!graph || demo || ready !== true || mapping || !projectMap || projectMap.asks || askedFor.current.has(graph.id) || searchItems.length < 3) return
+    askedFor.current.add(graph.id)
+    const { id, name } = graph
+    void localJob(`Writing questions to try for ${name}`, makeAsks(name, searchItems)).then(asks => {
+      const latest = mapsRef.current[id]
+      if (latest && !latest.asks) saveMap(id, name, { ...latest, asks })
+    }).catch(() => undefined)
+  }, [graph?.id, demo, ready, mapping, projectMap, searchItems])
   // Small text files from the code the chat works from (exams.csv, planner.py…), so questions about the current
   // data can be answered from memory too. Read on this Mac only; secret-looking files are skipped.
   const [projectFiles, setProjectFiles] = useState<{ key: string; files: { path: string; content: string }[] }>()
@@ -1671,7 +1708,7 @@ function App() {
           ? <span className="github-badge off" title="Bridge is reading this project's folder."><Github size={14} /><span>Checking GitHub…</span></span>
           : remote.url && remote.name ? <button type="button" className="github-badge" title={`Connected to GitHub. Every finished run is backed up to ${remote.name}. Click to open it.`}
             onClick={() => void openUrl(remote.url!).catch(report)}><Github size={14} /><span>{remote.name}</span><i /></button>
-          : <span className="github-badge off" title="This project isn't connected to GitHub, so its versions stay on this Mac only."><Github size={14} /><span>Not on GitHub</span></span>)}
+          : <button type="button" className="github-badge off" title="Not backed up to GitHub yet. Click to connect it." onClick={() => setGithubSetup(true)}><Github size={14} /><span>Not on GitHub</span></button>)}
       </div>
     </aside>
     {sidebar && <button className="sidebar-shade" aria-label="Close the sidebar" onClick={() => setSidebar(false)} />}
@@ -1709,9 +1746,6 @@ function App() {
                 open={reference => { setAsked(''); setComponent(null); setOverviewVisible(false); openProgress(reference) }}
                 escalateTo={target?.label} escalate={question => { if (!target) return; setAsked(''); setOverviewVisible(false); setComponent(null); void sendToThread(question, target) }} /></div>}
               {!searching && overviewVisible && <div className="bridge-chat-scroll">
-                {demo && <div className="component-history">
-                  <button type="button" className="button primary" onClick={() => setAsked('inspection teams')}>Find the inspection decision</button>
-                </div>}
                 <ProjectOverview name={graph.name} map={projectMap} items={searchItems} mapping={mapping === graph.id} error={mapError}
                   refresh={ready === true && !demo ? () => void mapProject(graph.id, graph.name) : undefined}
                   openComponent={next => { setComponent(next); setOverviewVisible(false) }}
@@ -1719,6 +1753,7 @@ function App() {
                     if (!reference.startsWith('checkout:') && !reference.startsWith('checkpoint:')) setOverviewVisible(false)
                     openProgress(reference)
                   }}
+                  ask={question => setAsked(question)}
                   since={since?.workspace === graph.id ? since.at : undefined} />
               </div>}
               {!searching && !overviewVisible && <div className="bridge-chat-scroll" key={JSON.stringify([graph.id, thread?.id, component])}>
@@ -1762,6 +1797,15 @@ function App() {
                 </ConversationScroll>
               </div>}
               <div className="bridge-chat-composer">
+                {thread && !searching && !overviewVisible && pendingApproval(`thread:${thread.id}`) && <ApprovalBar approval={pendingApproval(`thread:${thread.id}`)!}
+                  approve={how => {
+                    const waiting = pendingApproval(`thread:${thread.id}`)!
+                    clearApproval(`thread:${thread.id}`)
+                    if (how === 'always') allowAlways(graph.id, approvalFor(waiting, 'always').allow ?? [])
+                    const runner = options.find(o => o.agent === waiting.agent && o.key === target?.key) ?? options.find(o => o.agent === waiting.agent) ?? target
+                    if (runner) void sendToThread(waiting.prompt || 'Go ahead with what you were refused.', runner, [], approvalFor(waiting, how))
+                  }}
+                  dismiss={() => clearApproval(`thread:${thread.id}`)} />}
                 <div className="working-version" hidden={searching || overviewVisible}>Working from <strong title={thread?.commit ?? thread?.base}>{thread?.commit ? `Local draft · ${thread.commit.slice(0, 8)}` : thread?.base ? `Checkpoint ${thread.base.slice(0, 8)}` : startingPoint}</strong>
                   {evidence && <button type="button" className="button subtle" onClick={() => setChatEvidence(undefined)} aria-label={`Remove attached history: ${evidence.title}`}>{evidence.title} ×</button>}
                 </div>
@@ -1773,6 +1817,12 @@ function App() {
                     // "Bring back what we tried about …" restores earlier code instead of going to the AI.
                     const wanted = bringBackQuery(idea)
                     if (wanted) { await findBringBack(wanted); return true }
+                    // "Yes, approved" (or similar) right after a refusal approves exactly what was refused, for this run.
+                    const waiting = thread ? pendingApproval(`thread:${thread.id}`) : undefined
+                    if (waiting && thread && /^\s*(?:yes|yep|ok(?:ay)?|sure|approved?|allow(?:ed)?|go ahead|do it|you have (?:my )?(?:permission|approval))\b/i.test(idea)) {
+                      clearApproval(`thread:${thread.id}`)
+                      return sendToThread(idea, chosen, related, approvalFor(waiting, 'once'))
+                    }
                     return sendToThread(idea, chosen, related)
                   }} />
               </div>
@@ -1786,11 +1836,14 @@ function App() {
     {popup && <><button className="popup-shade" aria-label="Dismiss menu" onClick={() => setPopup(null)} /><div className="popup" role="menu" style={{ left: popup.x, top: popup.y }}>
       {popup.items.map(item => <Fragment key={item.name}>{item.divider && <hr className="popup-divider" />}<button role="menuitem" className={item.danger ? 'danger-text' : ''} onClick={() => { setPopup(null); item.run() }}><span>{item.name}</span>{item.hint && <kbd>{item.hint}</kbd>}</button></Fragment>)}
     </div></>}
-    {start && <StartScreen workspaces={[...rows].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).map(r => r.row)} current={graph ? workspace : null}
+    {start && <StartScreen workspaces={[...[...rows].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).map(r => r.row), ...workspaces.filter(w => w.id === SAMPLE_ID && w.sample && !rows.some(r => r.row.id === w.id))]} current={graph ? workspace : null}
       allProjects={() => { setStart(null); setBrowsing(true) }} activity={Object.fromEntries(rows.map(r => [r.row.id, r.at]))} initial={start.step ? { step: start.step } : undefined}
       open={workspaceId => { setStart(null); if (workspaceId !== workspace) switchWorkspace(workspaceId) }} close={() => setStart(null)}
-      created={created => { void listAgents().then(setAgents).catch(() => undefined); touch(created.id); setWorkspaces(current => current.some(row => row.id === created.id) ? current : [...current, { id: created.id, name: created.name, sample: false, revision: created.revision, error: null }]) }} />}
+      created={created => { void listAgents().then(setAgents).catch(() => undefined); touch(created.id); dropUnchosenSample(); setWorkspaces(current => current.some(row => row.id === created.id) ? current : [...current, { id: created.id, name: created.name, sample: false, revision: created.revision, error: null }]) }} />}
+    {githubSetup && graph && (thread?.project ?? graph.projects[0]?.id) && <GitHubSetup workspace={graph.id} project={(thread?.project ?? graph.projects[0]?.id)!} close={() => setGithubSetup(false)}
+      connected={name => { setGithubSetup(false); setRemoteCheck(n => n + 1); toast.success(`Connected to ${name}`, { description: 'Every change is backed up there from now on.' }) }} />}
     {form && <FormDialog key={form.title} form={form} close={() => setForm(null)} />}
+    <SetupGate />
   </div>
 }
 

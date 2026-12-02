@@ -1,3 +1,4 @@
+import { ChevronRight } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 /**
@@ -82,55 +83,113 @@ export function stepLabel(line?: string) {
   if (/^(Read|View)$/.test(tool)) return `Reading ${file(rest) ?? 'files'}`
   if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(tool)) return `Editing ${file(rest) ?? 'files'}`
   if (/^(Grep|Glob|LS|Search)$/.test(tool)) return 'Looking through the code'
-  if (tool === 'Bash') return `Running ${rest}`
+  // Just the command and a plain first argument ("Running git status"), never long paths or flags.
+  if (tool === 'Bash') { const [command, next] = rest.trim().split(/\s+/); return `Running ${command ?? 'a command'}${next && /^[a-z][\w.-]*$/i.test(next) ? ` ${next}` : ''}` }
   if (tool === 'edited') return `Editing ${rest.split(', ').map(file).join(', ')}`
   if (/^(TodoWrite|Task)$/.test(tool)) return 'Planning'
   if (/^Web/.test(tool)) return 'Looking something up'
   return `Running ${text}`
 }
 
-// The bridge in the bar: deck from x 10 to 290, towers at 80 and 220, main cable sagging to y 32.
-const cableY = (x: number) => x < 80 ? 36 - ((x - 10) / 70) * 24 : x > 220 ? 12 + ((x - 220) / 70) * 24 : 32 - 20 * ((x - 150) / 70) ** 2
-const hangers = Array.from({ length: 13 }, (_, i) => 90 + i * 10)
+/** One finished step in plain words, past tense: "Read README.md", "Ran python3 make_chart.py", "Edited index.html". */
+export function doneLabel(line: string) {
+  const text = line.replace(/^→\s*/, '')
+  const base = (p: string) => p.split('/').filter(Boolean).pop() ?? p
+  // Commands keep their words but lose long paths, so "python3 /long/temp/path/chart.py" reads "python3 chart.py".
+  const tidy = (command: string) => command
+    .replace(/(["'])([^"']*\/[^"']*)\1/g, (_q, _mark, path: string) => base(path))  // "/Applications/Google Chrome.app/…/Google Chrome" → Google Chrome
+    .replace(/(?<=^|[\s=:])(?:\$\w+|~)?(?:\/[^\s"';&|]+)+/g, path => base(path))     // /long/path/chart.py → chart.py
+    .replace(/\s+/g, ' ').trim().slice(0, 90)
+  const m = /^(\w+)\s*(.*)$/.exec(text)
+  if (!m) return { verb: 'Did', detail: text }
+  const [, tool, rest] = m
+  if (/^(Read|View)$/.test(tool)) return { verb: 'Read', detail: base(rest) }
+  if (/^(Edit|MultiEdit|NotebookEdit)$/.test(tool)) return { verb: 'Edited', detail: base(rest) }
+  if (tool === 'Write') return { verb: 'Wrote', detail: base(rest) }
+  if (tool === 'edited') return { verb: 'Edited', detail: rest.split(', ').map(base).join(', ') }
+  if (/^(Grep|Glob|LS|Search)$/.test(tool)) return { verb: 'Searched for', detail: rest ? `“${rest.slice(0, 40)}”` : 'files' }
+  if (tool === 'Bash') return { verb: 'Ran', detail: tidy(rest) }
+  if (/^(TodoWrite|Task)$/.test(tool)) return { verb: 'Planned', detail: 'the next steps' }
+  if (/^Web/.test(tool)) return { verb: 'Looked up', detail: rest.slice(0, 60) || 'something online' }
+  return { verb: 'Ran', detail: tidy(text) }
+}
 
-/** A bridge that builds itself as the reply comes in, with the percentage, time left, and what the AI is doing. */
-export function RunEstimate({ startedAt, finishedAt, who, agent, kind, steps, step, stop }: {
+/** The run's steps, with neighbours that did the same thing merged: "Read README.md, styles.css". */
+export function stepSummary(lines: string[]) {
+  const out: { verb: string; details: string[] }[] = []
+  for (const line of lines) {
+    const { verb, detail } = doneLabel(line)
+    const last = out.at(-1)
+    // The same step twice in a row (a retry) is one line; reads and edits in a row are one list.
+    if (last && last.verb === verb && last.details.at(-1) === detail) continue
+    if (last && last.verb === verb && (verb === 'Read' || verb === 'Edited') && last.details.length < 4) { if (!last.details.includes(detail)) last.details.push(detail) }
+    else out.push({ verb, details: [detail] })
+  }
+  return out
+}
+
+const short = (seconds: number) => {
+  const s = Math.max(0, Math.round(seconds))
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`
+}
+
+/** A tiny suspension bridge: its cables draw themselves, two headlights cross, water shimmers below. Still with reduced motion. */
+function BridgeMark({ done }: { done: boolean }) {
+  return <svg className={`run-mark${done ? ' done' : ''}`} viewBox="0 0 26 16" aria-hidden="true">
+    <path className="run-mark-water" d="M0 15 Q3.25 14 6.5 15 T13 15 T19.5 15 T26 15 T32.5 15" />
+    <path className="run-mark-cable" pathLength={100} d="M1 10 Q4.5 7.5 7 2.5 Q13 12 19 2.5 Q21.5 7.5 25 10" />
+    <rect className="run-mark-tower" x={6.2} y={2} width={1.6} height={10.5} rx={.5} />
+    <rect className="run-mark-tower" x={18.2} y={2} width={1.6} height={10.5} rx={.5} />
+    {[9, 11, 13, 15, 17].map(x => <line key={x} className="run-mark-hanger" x1={x} y1={x === 13 ? 7.4 : x === 11 || x === 15 ? 6.6 : 5} x2={x} y2={11.6} />)}
+    <line className="run-mark-deck" x1={0.5} y1={11.8} x2={25.5} y2={11.8} />
+    {!done && <><circle className="run-mark-car a" cx={1.5} cy={11} r={1.1} /><circle className="run-mark-car b" cx={24.5} cy={11} r={1.1} /></>}
+  </svg>
+}
+
+/**
+ * The run's progress as one line, like a coding agent's "thinking" row: a small bridge, what the AI is doing now,
+ * and how long it's been. The chevron opens the estimate and Stop.
+ */
+export function RunEstimate({ startedAt, finishedAt, who, agent, kind, steps, step, stop, log = [] }: {
   startedAt: number; finishedAt?: number; who: string; agent: string; kind: Kind; steps: number; step?: string; stop?: () => void
+  /** The run's steps so far ("→ Read README.md"), summarized when the row is opened. */
+  log?: string[]
 }) {
   const [now, setNow] = useState(Date.now)
+  const [open, setOpen] = useState(false)
   useEffect(() => {
     if (finishedAt) return
-    const timer = window.setInterval(() => setNow(Date.now()), 200)
+    const timer = window.setInterval(() => setNow(Date.now()), 500)
     return () => window.clearInterval(timer)
   }, [finishedAt])
   const expected = estimate(who, agent, kind)
   const elapsed = Math.max(0, ((finishedAt ?? now) - startedAt) / 1000)
   const pct = finishedAt ? 100 : Math.min(95, progress(elapsed, expected.seconds, steps, expected.steps))
   const left = Math.max(expected.seconds - elapsed, expected.steps && steps < expected.steps ? (expected.steps - steps) * (elapsed / Math.max(steps, 1)) * 0.6 : 0)
-  const front = 10 + (280 * pct) / 100
   const over = !finishedAt && elapsed > expected.seconds * 1.15
-  return <div className={`run-estimate${finishedAt ? ' done' : ''}`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}
-    aria-valuetext={finishedAt ? `Done in ${clock(elapsed)}` : `${Math.round(pct)}%`}>
-    <svg viewBox="0 0 300 54" aria-hidden="true">
-      <path className="est-water" d="M0 47 Q 25 44 50 47 T 100 47 T 150 47 T 200 47 T 250 47 T 300 47 T 350 47" />
-      <line className="est-plan" x1="10" y1="40" x2="290" y2="40" />
-      {[80, 220].map(x => <g key={x} className={`est-tower${front >= x - 6 ? ' up' : ''}`} style={{ transformOrigin: `${x}px 44px` }}>
-        <rect x={x - 3.5} y={10} width={2.4} height={34} /><rect x={x + 1.1} y={10} width={2.4} height={34} /><rect x={x - 4.5} y={9} width={9} height={2.2} />
-      </g>)}
-      <path className="est-cable" pathLength={100} strokeDasharray="100" strokeDashoffset={100 - pct} d="M10 36 Q45 26 80 12 Q150 52 220 12 Q255 26 290 36" />
-      {hangers.filter(x => x <= front).map(x => <line key={x} className="est-hanger" x1={x} y1={cableY(x)} x2={x} y2={40} />)}
-      <line className="est-deck" x1="10" y1="40" x2={front} y2="40" />
-      {!finishedAt && <><circle className="est-spark" cx={front} cy={40} r={3.2} /><circle className="est-spark-core" cx={front} cy={40} r={1.6} /></>}
-      {finishedAt && <circle className="est-crossing" cx={10} cy={38} r={2} />}
-    </svg>
-    <div className="est-line">
-      <b>{finishedAt ? 'Done' : `${Math.round(pct)}%`}</b>
-      <span>{finishedAt ? `in ${clock(elapsed)}` : over ? `Taking longer than usual · ${clock(elapsed)}` : `About ${clock(left)} left`}</span>
-      {!finishedAt && <small title={expected.runs ? `From ${who}'s last ${expected.runs} similar replies on this Mac` : 'No similar replies yet, so this is a rough guess'}>
-        {expected.runs ? `${kind === 'question' ? 'Answers' : 'Changes'} usually take ${clock(expected.seconds)}` : 'First estimate'}
-      </small>}
-      {stop && !finishedAt && <button type="button" className="est-stop" onClick={stop}>Stop</button>}
-    </div>
-    {!finishedAt && step && <p className="est-step">{step}</p>}
+  return <div className={`run-line${finishedAt ? ' done' : ''}`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}
+    aria-valuetext={finishedAt ? `Done in ${clock(elapsed)}` : step ?? 'Working'}>
+    <button type="button" className="run-line-row" onClick={() => setOpen(v => !v)} aria-expanded={open} title={finishedAt ? undefined : 'Show the estimate'}>
+      <BridgeMark done={Boolean(finishedAt)} />
+      <span className="run-line-step">{finishedAt ? `Done · ${log.length} ${log.length === 1 ? 'step' : 'steps'}` : step ?? `${who} is working`}</span>
+      <span className="run-line-time">{short(elapsed)}</span>
+      <ChevronRight size={14} className={`run-line-chevron${open ? ' open' : ''}`} />
+    </button>
+    {open && <div className="run-line-more">
+      {!finishedAt && <div className="run-line-stats">
+        <span className="run-line-bar" aria-hidden="true"><i style={{ width: `${Math.round(pct)}%` }} /></span>
+        <b>{Math.round(pct)}%</b>
+        <span>{over ? 'Taking longer than usual' : `about ${clock(left)} left`}</span>
+        <small title={expected.runs ? `From ${who}'s last ${expected.runs} similar replies on this Mac` : 'No similar replies yet, so this is a rough guess'}>
+          {expected.runs ? `${kind === 'question' ? 'answers' : 'changes'} usually take ${clock(expected.seconds)}` : 'first estimate'}</small>
+        {stop && <button type="button" className="est-stop" onClick={stop}>Stop</button>}
+      </div>}
+      {log.length > 0 ? <ol className="run-line-log">
+        {stepSummary(log).map((item, i, all) => <li key={i} className={!finishedAt && i === all.length - 1 ? 'now' : undefined}>
+          <span className="run-line-verb">{item.verb}</span> <span className="run-line-detail">{item.details.join(', ')}</span>
+          {!finishedAt && i === all.length - 1 && <em>now</em>}
+        </li>)}
+      </ol> : <p className="run-line-empty">{finishedAt ? 'No steps were recorded.' : 'Reading your message…'}</p>}
+    </div>}
   </div>
 }

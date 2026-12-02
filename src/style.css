@@ -499,8 +499,6 @@ kbd { font: inherit; display: flex; align-items: center; flex: none; gap: 1px; h
 .start-mark { display: grid; place-items: center; grid-template: 100% / 100%; width: 60px; height: 60px; }
 .start-home h1 { margin-top: 20px; font-size: 40px; font-weight: 650; letter-spacing: -.04em; }
 .start-tagline { max-width: 470px; margin-top: 10px; color: var(--muted); font-size: 15px; line-height: 1.55; }
-.start-flow { width: min(560px, 100%); margin: 34px 0 30px; }
-.start-flow text { font-family: inherit; }
 .start-choices { display: grid; gap: 10px; width: 100%; }
 .start-card { display: flex; align-items: center; gap: 16px; width: 100%; padding: 18px 20px; border-radius: 14px; text-align: left; background: var(--raised); border: 1px solid var(--line-strong); color: var(--muted); transition: border-color .15s, transform .15s, background .15s; }
 .start-card:hover:not(:disabled) { border-color: rgba(255, 255, 255, .2); background: var(--raised-2); transform: translateY(-1px); }
@@ -1151,27 +1149,28 @@ button.decision-card:hover, .decision-card-open:hover { border-color: rgba(255, 
 }
 
 /* Run progress: a suspension bridge that builds itself as the reply comes in. */
-.run-estimate { display: grid; gap: 4px; margin: 8px 0 2px; padding: 10px 12px 8px; border-radius: 10px; background: linear-gradient(180deg, rgba(42, 38, 92, .35), rgba(14, 16, 34, .55)); border: 1px solid rgba(143, 227, 194, .14); }
-.run-estimate svg { width: 100%; height: auto; max-height: 92px; overflow: visible; }
-.est-water { fill: none; stroke: rgba(120, 150, 255, .28); stroke-width: 1.2; animation: est-waves 3.2s linear infinite; }
+.run-estimate { display: grid; gap: 2px; margin: 6px 0 2px; padding: 6px 10px 6px; border-radius: 8px; background: rgba(255, 255, 255, .025); border: 1px solid var(--line); max-width: 420px; }
+.run-estimate svg { width: 100%; height: auto; max-height: 30px; overflow: visible; opacity: .8; }
+.est-water { fill: none; stroke: rgba(120, 150, 255, .16); stroke-width: 1; }
 @keyframes est-waves { from { transform: translateX(0); } to { transform: translateX(-50px); } }
 .est-plan { stroke: rgba(255, 255, 255, .12); stroke-width: 1.4; stroke-dasharray: 2 4; }
-.est-deck { stroke: #8fe3c2; stroke-width: 2.6; stroke-linecap: round; transition: x2 .2s linear; }
-.est-cable { fill: none; stroke: #8fe3c2; stroke-width: 1.4; transition: stroke-dashoffset .2s linear; filter: drop-shadow(0 0 3px rgba(143, 227, 194, .45)); }
+.est-deck { stroke: rgba(143, 227, 194, .85); stroke-width: 2; stroke-linecap: round; transition: x2 .4s linear; }
+.est-cable { fill: none; stroke: rgba(143, 227, 194, .7); stroke-width: 1.2; transition: stroke-dashoffset .4s linear; }
 .est-hanger { stroke: rgba(143, 227, 194, .5); stroke-width: .7; animation: est-drop .4s ease-out; }
 @keyframes est-drop { from { opacity: 0; } to { opacity: 1; } }
 .est-tower rect { fill: #e9e4d4; }
 .est-tower { transform: scaleY(0); transition: transform .6s cubic-bezier(.2, 1.4, .4, 1); }
 .est-tower.up { transform: scaleY(1); }
-.est-spark { fill: rgba(255, 214, 120, .35); animation: est-glow 1.1s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+.est-spark { fill: rgba(255, 214, 120, .2); animation: est-glow 2.4s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
 .est-spark-core { fill: #ffd678; }
-@keyframes est-glow { 0%, 100% { transform: scale(1); opacity: .9; } 50% { transform: scale(2); opacity: .3; } }
+@keyframes est-glow { 0%, 100% { transform: scale(1); opacity: .7; } 50% { transform: scale(1.4); opacity: .35; } }
 .est-line { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
-.est-line b { font-size: 18px; font-weight: 700; color: var(--text); letter-spacing: -.01em; }
+.est-line b { font-size: 13px; font-weight: 600; color: var(--text); }
 .est-line span { font-size: 12.5px; color: var(--text-2); }
 .est-line small { margin-left: auto; font-size: 11px; color: var(--muted); }
 .est-step { margin: 0; font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-@media (prefers-reduced-motion: reduce) { .est-water, .est-spark, .est-hanger { animation: none; } .est-tower, .est-deck, .est-cable { transition: none; } }
+/* Reduced motion: a still picture that fills in, with no pulsing, waves or growing towers. */
+@media (prefers-reduced-motion: reduce) { .est-water, .est-spark, .est-hanger, .est-crossing { animation: none; } .est-spark { display: none; } .est-tower, .est-deck, .est-cable { transition: none; } }
 
 /* Chat-only Bridge (no map): a column with the group bar, the history, and the composer. */
 .chat-column { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; min-width: 0; }
@@ -2039,3 +2038,103 @@ button.similar-prompt:hover { color: var(--accent-text); text-decoration: underl
 .setup-check { width: min(520px, 100%); margin: 14px auto 0; padding: 12px 14px; border: 1px solid var(--line, rgba(255,255,255,.1)); border-radius: 10px; display: grid; gap: 8px; text-align: left; font-size: 13px; }
 .setup-check p { margin: 0; display: flex; align-items: center; gap: 12px; justify-content: space-between; color: var(--muted, #a1a1aa); }
 .setup-check .button { flex: none; }
+
+/* Local AI setup: steps, download progress, done. */
+.local-setup .local-step { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 6px 0 0; font-size: 13px; color: var(--muted, #a1a1aa); }
+.local-setup .local-step .button { flex: none; }
+.local-progress { position: relative; flex: 1 0 200px; max-width: 260px; height: 26px; border-radius: 6px; background: rgba(255,255,255,.06); overflow: hidden; display: flex; align-items: center; }
+.local-progress i { position: absolute; inset: 0 auto 0 0; background: rgba(129,140,248,.35); transition: width .3s ease; }
+.local-progress span { position: relative; padding: 0 10px; font-size: 12px; white-space: nowrap; color: var(--text, #e4e4e7); }
+.local-done { display: flex; align-items: center; gap: 6px; color: #86efac; font-size: 13px; margin: 6px 0 0; }
+
+/* GitHub setup from the "Not on GitHub" badge. */
+.github-setup { position: relative; width: min(520px, calc(100vw - 32px)); }
+.github-setup h2 { display: flex; align-items: center; gap: 8px; }
+.github-close { position: absolute; top: 12px; right: 12px; }
+.github-step { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 12px; font-size: 13px; }
+.github-step .button { flex: none; }
+.github-user { font-size: 13px; margin: 10px 0 4px; }
+.github-choice { display: grid; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.08); }
+.github-choice strong { font-size: 13px; }
+.github-choice .button { justify-self: start; }
+.github-row { display: flex; align-items: center; gap: 8px; }
+.github-row input { flex: 1; min-width: 0; }
+.github-owner { font-size: 13px; color: var(--muted, #a1a1aa); white-space: nowrap; }
+button.github-badge.off { cursor: pointer; }
+
+/* Claude usage: what went wrong, and the one fix that applies. */
+.usage-error { display: grid; gap: 6px; margin-top: 6px; }
+.usage-error p { margin: 0; font-size: 11.5px; color: var(--muted, #a1a1aa); }
+.usage-error button { justify-self: start; font-size: 11.5px; padding: 2px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,.12); background: transparent; color: var(--text-2, #d4d4d8); cursor: pointer; }
+.usage-error button + button { margin-top: -2px; }
+
+/* A question to try, under the sample's overview. */
+.overview-suggests { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+.overview-suggest { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--line-strong, rgba(255,255,255,.14)); background: var(--raised, rgba(255,255,255,.03)); color: var(--text-2, #d4d4d8); font-size: 13px; cursor: pointer; }
+.overview-suggest:hover { color: var(--text, #fafafa); background: var(--hover, rgba(255,255,255,.06)); }
+
+/* Set up Bridge: local AI and GitHub, at launch when either is missing. */
+.setup-gate-shade { z-index: 70; }
+.setup-gate { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: auto; }
+.setup-gate-step { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--line, rgba(255,255,255,.1)); border-radius: 10px; }
+.setup-gate-step h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 14px; }
+.setup-gate-step h3 small { font-weight: 400; color: var(--muted, #a1a1aa); }
+.setup-gate-step > p { margin: 6px 0 0; font-size: 13px; color: var(--muted, #a1a1aa); }
+.setup-gate-step.ok h3 svg { color: #86efac; }
+.setup-gate-step .local-setup { margin: 10px 0 0; width: 100%; }
+.setup-gate-n { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; font-size: 11px; background: rgba(129,140,248,.25); }
+
+/* Run progress: one line, like a coding agent's thinking row, with a tiny bridge a light crosses. */
+.run-line { margin: 6px 0 2px; font-size: 13.5px; color: var(--text-2, #c8c8cf); }
+.run-line-row { display: inline-flex; align-items: center; gap: 9px; max-width: 100%; padding: 2px 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+.run-line-step { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-line-time { flex: none; color: var(--muted, #8b8b93); font-variant-numeric: tabular-nums; }
+.run-line-chevron { flex: none; color: var(--muted, #8b8b93); transition: transform .15s; }
+.run-line-chevron.open { transform: rotate(90deg); }
+.run-line-more { margin: 6px 0 2px 31px; padding: 10px 12px; border-left: 1px solid var(--line, rgba(255,255,255,.1)); font-size: 12.5px; color: var(--muted, #8b8b93); max-width: 620px; }
+.run-line-stats { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin-bottom: 10px; }
+.run-line-stats b { color: var(--text, #f4f4f5); font-variant-numeric: tabular-nums; }
+.run-line-bar { position: relative; width: 120px; height: 4px; border-radius: 2px; background: rgba(255,255,255,.08); overflow: hidden; }
+.run-line-bar i { position: absolute; inset: 0 auto 0 0; border-radius: 2px; background: linear-gradient(90deg, #d9a77a, #ffd29a); transition: width .5s ease; }
+.run-line-log { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; counter-reset: step; }
+.run-line-log li { position: relative; padding-left: 22px; line-height: 1.45; color: var(--text-2, #c8c8cf); counter-increment: step; }
+.run-line-log li::before { content: counter(step); position: absolute; left: 0; top: 1px; width: 15px; font-size: 10.5px; text-align: right; color: var(--faint, #6b6b73); font-variant-numeric: tabular-nums; }
+.run-line-log li.now { color: var(--text, #f4f4f5); }
+.run-line-log em { margin-left: 6px; font-style: normal; font-size: 10.5px; color: #d9a77a; }
+.run-line-verb { color: var(--muted, #8b8b93); }
+.run-line-detail { font-family: var(--mono, ui-monospace, monospace); font-size: 11.5px; word-break: break-word; }
+.run-line-empty { margin: 0; }
+.run-line.done { color: var(--muted, #8b8b93); animation: est-fade 2.4s ease-in forwards; }
+.run-mark { flex: none; width: 26px; height: 16px; overflow: visible; }
+.run-mark-tower { fill: #e7b98d; }
+.run-mark-deck { stroke: #e7b98d; stroke-width: 1.5; stroke-linecap: round; }
+.run-mark-hanger { stroke: rgba(231, 185, 141, .45); stroke-width: .5; }
+.run-mark-cable { fill: none; stroke: #f1c99d; stroke-width: 1.1; stroke-linecap: round; stroke-dasharray: 100; animation: run-cable 2.8s ease-in-out infinite; }
+.run-mark-water { fill: none; stroke: rgba(129, 140, 248, .45); stroke-width: .8; animation: run-water 2.2s linear infinite; }
+.run-mark-car { animation: run-car 2.2s cubic-bezier(.45, 0, .55, 1) infinite; }
+.run-mark-car.a { fill: #ffe2b0; filter: drop-shadow(0 0 1.5px #ffd29a); }
+.run-mark-car.b { fill: #b8c4ff; filter: drop-shadow(0 0 1.5px #9daaff); animation-name: run-car-back; animation-delay: -1.1s; }
+@keyframes run-cable { 0% { stroke-dashoffset: 100; opacity: .5; } 45%, 70% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: -100; opacity: .5; } }
+@keyframes run-water { from { transform: translateX(0); } to { transform: translateX(-6.5px); } }
+@keyframes run-car { 0% { transform: translateX(0); opacity: 0; } 12%, 88% { opacity: 1; } 100% { transform: translateX(23px); opacity: 0; } }
+@keyframes run-car-back { 0% { transform: translateX(0); opacity: 0; } 12%, 88% { opacity: 1; } 100% { transform: translateX(-23px); opacity: 0; } }
+.run-mark.done .run-mark-tower { fill: #86efac; }
+.run-mark.done .run-mark-deck, .run-mark.done .run-mark-cable { stroke: #86efac; animation: none; stroke-dashoffset: 0; }
+.run-mark.done .run-mark-hanger { stroke: rgba(134, 239, 172, .5); }
+.run-mark.done { animation: run-done 1.2s ease-out 1; }
+@keyframes run-done { 0% { filter: drop-shadow(0 0 0 rgba(134,239,172,0)); } 40% { filter: drop-shadow(0 0 4px rgba(134,239,172,.8)); } 100% { filter: drop-shadow(0 0 0 rgba(134,239,172,0)); } }
+@media (prefers-reduced-motion: reduce) { .run-mark-cable, .run-mark-water, .run-mark-car, .run-mark.done { animation: none; } .run-mark-cable { stroke-dashoffset: 0; } .run-mark-car.b { display: none; } .run-mark-car.a { transform: translateX(11px); } .run-line.done { animation: none; } }
+
+/* A page the AI saved as HTML, shown live in the chat. */
+.chat-page { display: block; width: 100%; max-width: 760px; height: 420px; border: 1px solid var(--line, rgba(255,255,255,.12)); border-radius: 10px; background: #fff; }
+
+/* What the last reply needed your OK for. */
+.approval-bar { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 8px; padding: 10px 12px; border: 1px solid rgba(217, 167, 122, .35); border-radius: 10px; background: rgba(217, 167, 122, .06); font-size: 13px; }
+.approval-bar > svg { flex: none; margin-top: 2px; color: #d9a77a; }
+.approval-text { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.approval-text code { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 1px 6px; border-radius: 5px; background: rgba(255,255,255,.06); }
+.approval-text span { color: var(--text-2, #c8c8cf); overflow: hidden; text-overflow: ellipsis; }
+.approval-text small { flex-basis: 100%; color: var(--muted, #8b8b93); }
+.approval-actions { flex: none; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; max-width: 300px; }
+.approval-text code.risky { color: #fdba74; background: rgba(253, 186, 116, .1); }
+.github-checking { display: flex; align-items: center; gap: 8px; }

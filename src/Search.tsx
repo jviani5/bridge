@@ -75,6 +75,8 @@ export function looksLikeQuestion(text: string) {
   // "Can you add…?" asks for work, even with a question mark.
   if (/^(?:please\s+)?(?:can|could|would|will) you\s+(?:add|make|change|fix|build|create|update|remove|delete|write|run|rerun|try|implement|refactor|move|rename|chart|plot|graph)\b/.test(t)) return false
   if (/^how about\b/.test(t)) return false
+  // Asking to see something made (a chart, a screenshot, how a page looks) is work for the AI, even phrased "show me what…".
+  if (/\b(?:looks? like|chart|graph|plot|screenshot|preview|picture|image|visuali[sz]e|diagram|mock-?up)\b/.test(t) && !/\b(?:did|have) we\b|\btried\b/.test(t)) return false
   return /\?$/.test(t)
     || /^(?:quick question|question)\b|no code changes?\b/.test(t)
     || /^(?:did|have|has|had|what|what's|whats|when|why|which|where|who|was|were|is|are|do we|does|show me|find|remind me|tell me|summari[sz]e|recap)\b/.test(t)
