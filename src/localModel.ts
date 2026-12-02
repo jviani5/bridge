@@ -165,11 +165,14 @@ export function localWasBusy() { return timedOut }
 const jobs = new Map<number, { label: string; started: number }>()
 let jobId = 0
 let lastUnstick = 0
-export function localJob<T>(label: string, work: Promise<T>): Promise<T> {
+/** Tracks a long local AI job for the sidebar. A job with several steps gets `step` to say which one it's on. */
+export function localJob<T>(label: string, work: Promise<T> | ((step: (label: string) => void) => Promise<T>)): Promise<T> {
   const id = ++jobId
   jobs.set(id, { label, started: Date.now() })
   changed()
-  return work.finally(() => { jobs.delete(id); if (!jobs.size) timedOut = false; changed() })
+  const step = (next: string) => { const job = jobs.get(id); if (job && job.label !== next) { job.label = next; changed() } }
+  const running = typeof work === 'function' ? work(step) : work
+  return running.finally(() => { jobs.delete(id); if (!jobs.size) timedOut = false; changed() })
 }
 export const localJobs = () => [...jobs.values()]
 

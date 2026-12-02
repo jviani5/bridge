@@ -160,7 +160,9 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
             ? <p>{answer.text.split(/(\[\d+\])/).map((part, i) => {
               const n = /^\[(\d+)\]$/.exec(part)?.[1]
               const match = n ? (answer.cites ?? shown.matches)[Number(n) - 1] : undefined
-              return match ? <button key={i} type="button" className="cite" title={match.title} onClick={() => go(match)}>{n}</button> : part
+              // The number shown is the record's place in the list below, not in the order the AI read them.
+              const shownAt = match ? shown.matches.indexOf(match) + 1 : 0
+              return match ? <button key={i} type="button" className="cite" title={match.title} onClick={() => go(match)}>{shownAt || n}</button> : part
             })}</p>
             : <p className="muted">Reading what matched…</p>}
         </div>}

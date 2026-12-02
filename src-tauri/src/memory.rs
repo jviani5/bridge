@@ -84,7 +84,7 @@ mod tests {
     #[test]
     fn keeps_memory_files_inside_the_folder() {
         for bad in ["../graph.json", "/etc/x.md", "chats/a.txt", "a//b.md", "chats/../../x.md", "", "chats/a b.md"] { assert!(!safe(bad), "{bad}") }
-        for good in ["overview.md", "chats/2f1a-thread.json", "evidence/oi-levels.md"] { assert!(safe(good), "{good}") }
+        for good in ["overview.md", "chats/2f1a-thread.json", "evidence/levels.md"] { assert!(safe(good), "{good}") }
     }
 
     #[test]

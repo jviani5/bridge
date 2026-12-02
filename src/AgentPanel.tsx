@@ -11,6 +11,8 @@ export interface CompletionNotice {
   workspace: string
   node: string | null
   scope?: string
+  component?: string | null
+  chapter?: string
   title: string
   agent: string
 }
@@ -85,7 +87,7 @@ export function modelFor(node: KnowledgeNode) {
   return agentFor(node) === 'claude' ? (/opus/i.test(node.title) ? 'opus' : /sonnet/i.test(node.title) ? 'sonnet' : /haiku/i.test(node.title) ? 'haiku' : null) : null
 }
 
-export interface RunRequest { workspace: string; node: KnowledgeNode; agent: string; project: string; branch: string; instruction: string; model?: string; historyIndex?: string; base?: string; context?: string; draft?: boolean; sessionOnly?: boolean; storageKey?: string; destination?: Pick<CompletionNotice, 'node' | 'title' | 'agent' | 'scope'> }
+export interface RunRequest { workspace: string; node: KnowledgeNode; agent: string; project: string; branch: string; instruction: string; model?: string; historyIndex?: string; base?: string; context?: string; draft?: boolean; sessionOnly?: boolean; storageKey?: string; destination?: Pick<CompletionNotice, 'node' | 'title' | 'agent' | 'scope' | 'component' | 'chapter'> }
 /** Starts an agent run and tracks it so any view of the node can show its progress. */
 export async function startRun({ workspace, node, agent, project, branch, instruction, model, historyIndex, base, context, draft, sessionOnly, storageKey, destination }: RunRequest) {
   await wire()

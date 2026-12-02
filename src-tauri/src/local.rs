@@ -201,23 +201,72 @@ pub struct ProjectMap { overview: String, components: Vec<MapComponent> }
 
 /// The project's shape from its saved history: a paragraph on what it is and where it stands, and the parts it
 /// breaks into, each with the records (by number) that shaped it. Component names in the paragraph become links.
-fn project_map(project: &str, existing: &[String], sources: &[(String, String, String)]) -> Result<ProjectMap, String> {
+/// Adds features from new changes to the "what it does" sentence, keeping the rest of its wording.
+fn add_features(sentence: &str, news: &[String]) -> Result<String, String> {
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "required": ["sentence"], "properties": { "sentence": { "type": "string" } } },
+        "options": { "temperature": 0, "num_predict": 200 },
+        "messages": [
+            { "role": "system", "content": "You keep one sentence of a project description up to date. Reply as JSON {\"sentence\": \"...\"}. If a change adds something the project now does for its users, add it to the sentence as a short clause in the sentence's own words (like \", and sends each new candidate to Telegram\"), keeping all of its other wording. Never copy a change's title or text into the sentence. If no change adds a feature (fixes, data updates, questions, refactors), return the sentence exactly as given." },
+            { "role": "user", "content": format!("Sentence: {sentence}\n\nChanges since it was written:\n{}", news.join("\n")) },
+        ],
+    }), 60)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    let text = serde_json::from_str::<serde_json::Value>(content).ok().and_then(|v| v["sentence"].as_str().map(str::trim).map(String::from)).unwrap_or_default();
+    // It must still be the same sentence, grown a little: never a rewrite or a paragraph.
+    let first = |t: &str| t.split_whitespace().next().unwrap_or("").to_lowercase();
+    if text.is_empty() || first(&text) != first(sentence) || text.len() > sentence.len() + 160
+        || text.matches(':').count() > sentence.matches(':').count() || text.contains("Current.") { return Err("No usable sentence".into()) }
+    Ok(text)
+}
+
+/// Drops "(record 17)" and "(records 3 and 5)" notes the model writes into a sentence.
+fn drop_record_notes(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('(') {
+        let Some(len) = rest[start..].find(')') else { break };
+        let inside = rest[start + 1..start + len].to_lowercase();
+        let words = inside.trim_start_matches("records").trim_start_matches("record").trim_start_matches("sources").trim_start_matches("source");
+        let is_note = words.len() < inside.len() && words.chars().any(|c| c.is_ascii_digit())
+            && words.replace("and", "").chars().all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace());
+        out.push_str(&rest[..start]);
+        if !is_note { out.push_str(&rest[start..=start + len]) }
+        rest = &rest[start + len + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn project_map(project: &str, existing: &[String], previous: &str, sources: &[(String, String, String)]) -> Result<ProjectMap, String> {
     // Kept short so the job takes a minute or so, not several: Ollama makes quick requests wait while it runs.
+    // The description in use now: sentences the records haven't changed come back word for word, so it doesn't drift.
+    // Only a description already written to the template is kept; an older free-form one is rewritten once.
+    let keep = if !previous.trim_start().to_lowercase().starts_with(&format!("{} is ", project.to_lowercase())) { String::new() } else {
+        format!("\n\nThe current description is: \"{}\"\nKeep its first three sentences word for word unless a record shows one is no longer true. Write the last sentence (Still open) fresh from the newest records.",
+            previous.split(['[', ']']).enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, t)| t).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", "."))
+    };
     let list: String = sources.iter().take(30).enumerate()
         .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(200).collect::<String>())).collect();
+    // The description always has the same four sentences in the same order, so it reads the same way every time
+    // and a refresh only changes what the records changed.
+    const SLOTS: [&str; 4] = ["what", "does", "built", "next"];
+    let sentence = json!({ "type": "object", "required": ["sentence", "records"], "properties": {
+        "sentence": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } });
     let reply = post("/api/chat", &json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "required": ["overview", "components"], "properties": {
-            "overview": { "type": "array", "items": { "type": "object", "required": ["sentence", "records"], "properties": {
-                "sentence": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } },
+            "overview": { "type": "object", "required": SLOTS, "properties": {
+                "what": sentence, "does": sentence, "built": sentence, "next": sentence } },
             "components": { "type": "array", "items": { "type": "object", "required": ["name", "summary", "records"], "properties": {
                 "name": { "type": "string" }, "summary": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } } } },
-        "options": { "temperature": 0, "num_predict": 700, "num_ctx": 6144 },
+        "options": { "temperature": 0, "num_predict": 1400, "num_ctx": 6144 },
         "messages": [
-            { "role": "system", "content": "You map a software project from its saved history so someone returning after a week remembers it. Reply as JSON {\"components\": [{\"name\": \"...\", \"summary\": \"...\", \"records\": [1, 4]}], \"overview\": [{\"sentence\": \"...\", \"records\": [2]}]}. components: 3 to 6 parts the project is built from (never the project itself or its name), each named in 1 to 3 plain English words with spaces and a capital first letter (like \"Order intake\", \"Price rules\", \"Dashboard\"), with a one-sentence summary of how it works now, and the numbers of every record about it. overview: 4 to 7 sentences that read as one paragraph: what the project is, how it works now, what was tried and replaced, and what is still open. Each sentence names the component it is about using that component's exact name, and lists the records it comes from. Say a change's direction exactly as the record does. Use only the records given." },
-            { "role": "user", "content": if existing.is_empty() { format!("Project: {project}\n\nRecords, newest first:\n{list}") } else {
+            { "role": "system", "content": "You map a software project from its saved history so someone returning after a week remembers it. Reply as JSON {\"components\": [{\"name\": \"...\", \"summary\": \"...\", \"records\": [1, 4]}], \"overview\": {\"what\": {\"sentence\": \"...\", \"records\": [2]}, \"does\": {...}, \"built\": {...}, \"next\": {...}}}. components: 3 to 6 parts the project is built from (never the project itself or its name), each named in 1 to 3 plain English words with spaces and a capital first letter (like \"Order intake\", \"Price rules\", \"Dashboard\"), with a one-sentence summary of how it works now, and the numbers of every record about it. overview: the project description, four sentences that follow this template. what: \"[Project] is a [kind of project, e.g. web app, CLI tool, trading system] built to [solve which problem] for [whom].\" does: \"It [main thing it does] and [second key thing], [how it works now: the current version or rule, with its latest measured result and numbers exactly as the record gives them, if there is one].\" Describe only what is current or kept, never what a record marks Replaced or Ruled out. built: \"It is built with [languages, frameworks, data sources and tools the records name], and its design centers on [the key technical approach].\" Name only tools the records mention, and never Bridge, ThoughtWeb, Claude or Codex (they are where the records were kept, not part of the project); if they name none, describe the approach alone. next: \"Still open: [what is being built, tested or decided next].\" It is never something a record marks Replaced or Ruled out. Where a sentence talks about a component, use that component's exact name. Each sentence lists the records it comes from. Say a change's direction exactly as the record does. Use only the records given." },
+            { "role": "user", "content": if existing.is_empty() { format!("Project: {project}{keep}\n\nRecords, newest first:\n{list}") } else {
                 // Components stay put across refreshes: the reader learns them once, and their chats and hand moves hang on them.
-                format!("Project: {project}\n\nThe project's components already are: {}. Keep every one, with exactly these names, and file the records into them. Add a new component only if several records fit none of them, and at most one.\n\nRecords, newest first:\n{list}", existing.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "))
+                format!("Project: {project}{keep}\n\nThe project's components already are: {}. Keep every one, with exactly these names, and file the records into them. Add a new component only if several records fit none of them, and at most one.\n\nRecords, newest first:\n{list}", existing.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "))
             } },
         ],
     }), 240)?;
@@ -225,14 +274,31 @@ fn project_map(project: &str, existing: &[String], sources: &[(String, String, S
     #[derive(serde::Deserialize)]
     struct Sentence { sentence: String, records: Vec<usize> }
     #[derive(serde::Deserialize)]
-    struct Raw { overview: Vec<Sentence>, components: Vec<MapComponent> }
-    let raw: Raw = serde_json::from_str(content).map_err(|e| format!("The local model's map wasn't readable: {e}"))?;
+    struct Overview { what: Sentence, does: Sentence, built: Sentence, next: Sentence }
+    #[derive(serde::Deserialize)]
+    struct Raw { overview: Overview, components: Vec<MapComponent> }
+    let raw: Raw = serde_json::from_str(content).map_err(|e| if e.is_eof() { "The local AI's answer was cut off before it finished; the overview is unchanged. Try Refresh again.".to_string() } else { format!("The local AI's map wasn't readable ({e}); the overview is unchanged.") })?;
     let n = sources.len().min(30);
     // Citations come from each sentence's records, so they never depend on the model writing [n] itself.
-    let overview = raw.overview.iter().filter(|s| !s.sentence.trim().is_empty()).map(|s| {
+    // New features: a focused second step, since the model keeps the description's sentences as they were. Only
+    // records marked NEW (arrived since the current description) that change the project count.
+    let mut raw = raw;
+    let news: Vec<String> = sources.iter().take(30).filter(|(title, _, _)| title.starts_with("NEW Version") || title.starts_with("NEW Chat"))
+        .map(|(title, _, text)| {
+            let what = title.trim_start_matches("NEW ").split_once(": ").map_or(title.as_str(), |(_, t)| t);
+            let text = ["Current. ", "Kept. ", "Replaced. ", "Ruled out. ", "Finding. "].iter().fold(text.as_str(), |t, p| t.trim_start_matches(p));
+            format!("- {what}: {}", text.chars().take(200).collect::<String>())
+        }).collect();
+    if !previous.trim().is_empty() && !news.is_empty() {
+        if let Ok(sentence) = add_features(&raw.overview.does.sentence, &news) { raw.overview.does.sentence = sentence }
+    }
+    let overview = [&raw.overview.what, &raw.overview.does, &raw.overview.built, &raw.overview.next].into_iter().filter(|s| !s.sentence.trim().is_empty()).map(|s| {
         let mut seen = Vec::new();
         for &r in &s.records { if r >= 1 && r <= n && !seen.contains(&r) { seen.push(r) } }
         let text = s.sentence.trim().trim_end_matches(|c: char| c == '.' || c.is_whitespace()).replace(|c: char| c == '[' || c == ']', "");
+        // "(record 17)" written into the text: the citation chips already say which records it comes from.
+        let text = drop_record_notes(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = text.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
         format!("{text}{}.", seen.iter().take(3).map(|r| format!(" [{r}]")).collect::<String>())
     }).collect::<Vec<_>>().join(" ");
     let mut map = ProjectMap { overview, components: raw.components };
@@ -295,9 +361,10 @@ pub async fn local_open_questions(project: String, overview: String, components:
 }
 
 #[tauri::command]
-pub async fn local_project_map(project: String, existing: Option<Vec<String>>, sources: Vec<Source>) -> Result<ProjectMap, String> {
+pub async fn local_project_map(project: String, existing: Option<Vec<String>>, previous: Option<String>, sources: Vec<Source>) -> Result<ProjectMap, String> {
     let existing = existing.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || project_map(&project, &existing, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
+    let previous = previous.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || project_map(&project, &existing, &previous, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
         .await.map_err(|e| e.to_string())?
 }
 
@@ -429,10 +496,10 @@ mod tests {
             ("Chat: Calendar import", "Nov 24", "Read exam dates from a .ics calendar file into the schedule."),
             ("Note: Sidebar redesign", "Nov 22", "Planner interface: moved week view into the sidebar, dark theme."),
         ].iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
-        let m = super::project_map("Study Planner", &[], &srcs).unwrap();
-        let kept = super::project_map("Study Planner", &["Rest days".into(), "Study hours cap".into(), "Calendar import".into(), "Interface".into()], &srcs).unwrap();
+        let m = super::project_map("Study Planner", &[], "", &srcs).unwrap();
+        let kept = super::project_map("Study Planner", &["Rest days".into(), "Study hours cap".into(), "Calendar import".into(), "Interface".into()], &m.overview, &srcs).unwrap();
         let names: Vec<&str> = kept.components.iter().map(|c| c.name.as_str()).collect();
-        eprintln!("kept: {names:?}");
+        eprintln!("kept: {names:?}\nfirst: {}\nagain: {}", m.overview, kept.overview);
         assert!(["Rest days", "Study hours cap", "Calendar import"].iter().all(|n| names.contains(n)), "{names:?}");
         let qs = super::open_questions("Study Planner", "A planner that schedules study blocks before exams. Still open: whether the 1-hour review before each exam helps grades.", &["Study hours cap".into(), "Calendar import".into()],
             &[], &[], &srcs).unwrap();
@@ -443,6 +510,35 @@ mod tests {
         assert!(super::same_group("Create light study plan", &["Give me a lighter week before finals".into()], "That cut too much, use 3 days instead of 5").unwrap());
     }
 
+}
+
+#[cfg(test)]
+mod overview_template {
+    /// The description keeps the four-sentence template, and a second refresh with one new record keeps it steady.
+    #[test]
+    fn drops_record_notes() {
+        assert_eq!(super::drop_record_notes("v2.2 peak (record 17) and OI (records 3 and 5) (2.5× ATR)").split_whitespace().collect::<Vec<_>>().join(" "), "v2.2 peak and OI (2.5× ATR)");
+    }
+
+    #[test]
+    #[ignore = "needs the local model"]
+    fn local_overview_template() {
+        let mut srcs: Vec<(String, String, String)> = [
+            ("Version: Steep rule v2", "Nov 20", "Current. Python scanner flags SPY option reversals when price moves 0.4% in 3 candles; uses Polygon minute bars."),
+            ("Evidence: OI levels test", "Nov 18", "Kept. Reversals near high open-interest strikes won 58% over 120 trades vs 49% elsewhere."),
+            ("Version: Tiered exits", "Nov 15", "Replaced. Took profit at 20% and 40%; replaced by a single 30% fade exit."),
+            ("Chat: Dashboard", "Nov 12", "Streamlit dashboard shows today's candidates and filled trades."),
+        ].iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
+        let first = super::project_map("Bot", &[], "", &srcs).unwrap();
+        eprintln!("first: {}", first.overview);
+        srcs.insert(0, ("NEW Version: Telegram alerts".into(), "Nov 22".into(), "Current. Sends each new reversal candidate to a Telegram channel within a minute.".into()));
+        let names: Vec<String> = first.components.iter().map(|c| c.name.clone()).collect();
+        let again = super::project_map("Bot", &names, &first.overview, &srcs).unwrap();
+        eprintln!("again: {}", again.overview);
+        assert!(first.overview.starts_with("Bot is") && again.overview.starts_with("Bot is"), "{}", again.overview);
+        assert!(again.overview.contains("Still open:") && !again.overview.contains("So far"), "{}", again.overview);
+        assert!(again.overview.to_lowercase().contains("telegram"), "the new feature joins the description: {}", again.overview);
+    }
 }
 
 #[cfg(test)]

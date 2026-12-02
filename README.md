@@ -1,35 +1,98 @@
+<div align="center">
+
+<img src="src-tauri/icons/icon.png" width="88" alt="">
+
 # Bridge
 
-Bridge is a local-first macOS workspace for long-running projects with Claude Code, Codex, Gemini CLI, and Cursor’s CLI. It remembers what changed, what you already tried, and the evidence behind a decision. Ask a question about the project, follow the citation to the original work, and carry the relevant context into your next prompt.
+**Bridge gives your Claude Code and Codex projects a memory: every attempt, decision and file change is saved, searchable, and one click away from coming back.**
 
-> **Tried Bridge?** [Share feedback, report a bug, or suggest a feature →](https://github.com/jviani5/bridge/issues/new?template=feedback.yml)
+<a href="https://github.com/jviani5/bridge/releases/latest/download/Bridge.dmg"><img src="https://img.shields.io/badge/Download%20for%20Mac-Apple%20silicon-111111?style=for-the-badge&logo=apple&logoColor=white" alt="Download Bridge for Mac" height="44"></a>
 
-## Where it helps
+<sub>Free · macOS on Apple silicon · <a href="#install-in-under-two-minutes">Install in under two minutes</a> · <a href="https://github.com/jviani5/bridge/issues/new?template=feedback.yml">Send feedback</a></sub>
 
-| Use case | Example |
+<br><br>
+
+<img src="docs/demo.gif" width="860" alt="Asking Bridge what was tried, opening the component it belongs to, and bringing back an earlier version">
+
+</div>
+
+## What it does
+
+Long AI projects lose their memory. Each Claude Code or Codex session starts fresh, the reasoning behind a change lives in a chat you can't find, and going back to something that worked means digging through Git. Bridge sits next to the tools you already use and keeps all of it:
+
+- **An overview that stays current.** What the project is, what it does now and what's still open, rewritten by a local AI as work lands.
+- **Your project split into components.** Every prompt and every change is sorted into the part it's about, automatically.
+- **Ask the project.** "Did we try a lighter schedule?" is answered from your own history, with links to the original work. It runs on your Mac and costs nothing.
+- **Bring anything back.** "Bring back the planner from before we added days left" restores just those files, as a new step you can undo.
+- **Backed up without thinking about it.** Every change goes to GitHub and into `main`. Secrets stay in one file that's never pushed.
+- **Works with work done elsewhere.** Use Claude Code or Codex in a terminal as usual; when you come back, Bridge offers to take it in.
+
+## Screenshots
+
+| | |
 | --- | --- |
-| Resume a project after time away | Open the overview: what the project is, what changed since your last visit, and which questions are still open. |
-| Avoid repeating an experiment | Ask “What did we try for the light-day cap?” and get the attempts in order, answered from saved memory on your Mac, with citations. While you write a prompt, **Tried before** shows earlier work like it. |
-| Work on one part of a larger project | Your project is split into components, and every prompt is sorted into the one it’s about. See [How projects are organized](#how-projects-are-organized). |
-| Bring back something you tried | Type “bring back what we tried about …”. Bridge finds it and restores only the files that work changed, as a new step, so later work elsewhere stays. |
-| Switch between AIs | Pick any model your Claude Code or Codex CLI offers; the list updates itself when they add models. |
-| Compare iterations | Ask for a chart; it shows in the chat and is saved with the project. |
+| <img src="docs/screenshots/overview.png" alt="Project overview with components in the sidebar"> | <img src="docs/screenshots/component.png" alt="A component's conversation, with the change saved to main on GitHub"> |
+| **Overview.** What the project is and what's still open, with links into each component. | **Components.** Each part of the project has its own conversation and history. |
+| <img src="docs/screenshots/ask.png" alt="An answer from the project's memory, with citations"> | <img src="docs/screenshots/bring-back.png" alt="Bringing back a file from before a change"> |
+| **Ask the project.** Answered locally from what you've done, with sources. | **Bring it back.** Pick an earlier version and restore only what it changed. |
+
+## How it compares
+
+| | Bridge | Claude Code or Codex on their own | Notes in `CLAUDE.md` or `AGENTS.md` | Git and GitHub alone |
+| --- | :---: | :---: | :---: | :---: |
+| Remembers every attempt and why it was made | ✓ | One session at a time | Only what you write down | Code only, not the reasoning |
+| Answers “did we try …?” with sources | ✓ | — | — | — |
+| Brings back earlier work in plain words | ✓ | — | — | By commit, by hand |
+| Sorts work into the parts of the project | ✓ | — | By hand | — |
+| Backs up every change automatically | ✓ | — | — | When you commit and push |
+| Works across Claude Code, Codex and Gemini | ✓ | One tool each | ✓ | ✓ |
+| Memory search runs on your Mac, free | ✓ | — | — | — |
+
+Bridge doesn't replace your AI tool: it runs Claude Code, Codex or Gemini CLI for you, or picks up the work you did in them directly.
+
+## Install in under two minutes
+
+1. **[Download Bridge.dmg](https://github.com/jviani5/bridge/releases/latest/download/Bridge.dmg)**, open it, and drag **Bridge** into **Applications**.
+2. **Open Bridge.** It isn't notarized by Apple yet, so the first time macOS says it can't check it. Open **System Settings → Privacy & Security** and click **Open Anyway**. You only do this once.
+3. **Follow the start screen.** If Git is missing, click **Install Git**. Apple installs its free command line tools in a few minutes; you don't need Xcode.
+
+You need an AI coding tool signed in once: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex) or [Gemini CLI](https://geminicli.com/docs/get-started/installation/).
+
+Optional:
+- **[Ollama](https://ollama.com/download)** for the free local AI that writes the overview, sorts work and answers questions. Bridge offers to download its two small models.
+- **[GitHub CLI](https://cli.github.com)**, signed in with `gh auth login`, for automatic backups to GitHub.
+
+<details>
+<summary>Prefer Terminal for step 2?</summary>
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Bridge.app
+```
+
+</details>
 
 ## How projects are organized
 
-Bridge splits each project into **components**: the parts it’s built from, such as *Exams data*, *Review days* and *Light day cap* in a study planner. The local AI finds them from the project’s history and writes a one-line description of each. The sidebar is just the **Overview** plus these components.
+Bridge splits each project into **components**: the parts it's built from, such as *Exams data*, *Review days* and *Light day cap* in a study planner. The local AI finds them from the project's history and writes a one-line description of each. The sidebar is just the **Overview** plus these components.
 
 Your work is **sorted into components automatically**:
 
-- **As you prompt.** Each prompt is filed into the component it’s about, and Bridge opens that component. Prompting from a component’s page keeps the work there. A prompt about something else starts its own part of the chat in the right place.
-- **For everything saved.** Chats, versions, findings and notes are filed by meaning within seconds of being saved, so a component page shows everything done on that part, newest last, with the conversation for that part only.
-- **Stable over time.** Components keep their names as the project grows; a new one is added only when work clearly fits none of them. You can move anything to another component by hand, and it stays there.
+- **As you prompt.** Each prompt is filed into the component it's about, and Bridge opens that component. Prompting from a component's page keeps the work there.
+- **For everything saved.** Chats, versions, findings and notes are filed by meaning within seconds of being saved.
+- **Stable over time.** Components keep their names as the project grows; a new one is added only when work clearly fits none of them. You can move anything by hand, and it stays there.
 
 Components are views, not copies: all prompts share one line of code, so the parts never drift apart. Work that fits no component appears under **General**.
 
-## Build and run on macOS
+## Where your work goes
 
-Prerequisites are Git, Node.js 22.12 or newer, a stable Rust toolchain with Cargo, and the Xcode Command Line Tools. Install the Command Line Tools with `xcode-select --install` if needed.
+- **Code:** every change a chat makes is committed, backed up to GitHub, and put into `main`. Your project folder follows when it has nothing uncommitted. Bridge asks first for repositories with deploy workflows, for projects marked code-only (`git config bridge.codeOnly true`), and when changes conflict.
+- **Secrets:** each project gets `.bridge/secrets.env`, which Git ignores. Bridge tells Claude Code, Codex and Gemini (through `AGENTS.md`) to keep keys and tokens there. Secrets pasted into a prompt are hidden before a conversation is saved.
+- **Memory:** the project's `memory/` folder holds Markdown and JSON for kept chats, findings, the overview, components and open questions, on your Mac.
+- **AI usage:** the local AI (Ollama) runs on your Mac. **Prompt AI** uses the CLI you choose, which sends the prompt and selected context to that provider.
+
+## Build from source
+
+For contributors. You need Git, Node.js 22.12 or newer, and a stable Rust toolchain.
 
 ```sh
 git clone https://github.com/jviani5/bridge.git
@@ -38,36 +101,13 @@ npm ci
 npm run tauri -- dev
 ```
 
-To build a standalone app:
-
-```sh
-npm run app
-open src-tauri/target/release/bundle/macos/Bridge.app
-```
-
-The default macOS build is signed for local use and may ask for access to the folders you choose. Install and sign in to the CLI you want to use separately. For Gemini, install [Gemini CLI](https://geminicli.com/docs/get-started/installation/), open `gemini` in Terminal to sign in, and select **Gemini · Auto** in Bridge. Gemini runs with its sandbox and auto-edit mode. Shell operations that need approval may be unavailable in a non-interactive run. Bridge uses those CLIs for **Prompt AI**. For local search ranking, summaries, and routing, install Ollama and start it, then use Bridge’s local AI setup or pull the default models:
-
-```sh
-ollama pull qwen3:4b
-ollama pull nomic-embed-text
-```
-
-## First project
-
-1. Start a project or import a local project folder from the start screen. Check which files are in the folder before importing. If there is no Git history yet, Bridge can create a local starting commit.
-2. Type in the box at the bottom. Questions about the project go to **Ask project** and are answered from saved memory and the project’s small text files, on your Mac with no AI usage; **Ask … instead** sends one on to your AI. Requests for work go to **Prompt AI** and are sorted into the component they’re about.
-3. Each change says where it’s saved: this Mac, backed up to GitHub, or the main version. **Back up to GitHub** and **Make it the main version** appear when you point at it.
-4. Use the overview’s open questions to pick the next test, and “bring back …” to return to something you tried.
-
-## What Bridge stores
-
-The workspace’s `memory/` folder contains Markdown and JSON for kept chats, findings, the project overview, components, and open or reviewed questions. Git holds code revisions. Saved visuals use separate local storage. Routine exchanges can stay temporary.
-
-Local model features use Ollama on this Mac: labels, summaries, the overview, sorting work into components, and answers from memory. Quick steps never wait on a long local job; they fall back to keywords after a few seconds, and the sidebar shows when the local AI is busy. The full overview is rewritten only after enough new work, or when you ask. What the local AI works out (similarity vectors, answers) is cached, so Bridge gets faster as you use it. **Prompt AI** uses your chosen CLI, which sends the prompt and selected context to that provider. GitHub collaboration for the memory files is planned. This repository is a source checkout and contains no example market snapshots or private project history.
-
-## Checks
+To build the app: `npm run app`. To run the checks:
 
 ```sh
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
+
+---
+
+**Tried Bridge?** [Share feedback, report a bug, or suggest a feature →](https://github.com/jviani5/bridge/issues/new?template=feedback.yml)

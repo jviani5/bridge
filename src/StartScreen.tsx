@@ -2,10 +2,11 @@ import thoughtWebIcon from '../src-tauri/icons/icon.png'
 import { invoke } from '@tauri-apps/api/core'
 import { open as pickFolder } from '@tauri-apps/plugin-dialog'
 import { ArrowLeft, ArrowRight, Check, Copy, FolderGit2, FolderInput, FolderOpen, Plus } from 'lucide-react'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useId, useState, type FormEvent } from 'react'
 import { api, arrange, id, makeNode, type Graph, type Workspace } from './model'
 import { cardSize } from './VersionPreview'
 import { LocalSetup } from './LocalSetup'
+import { SetupCheck } from './SetupCheck'
 import { ago } from './ProjectsHome'
 
 interface ProjectGit { exists: boolean; repository: boolean; head: string }
@@ -50,30 +51,43 @@ export function StartScreen({ workspaces, initial, current, open, created, close
   const [error, setError] = useState('')
   const [working, setWorking] = useState(false)
 
-  // Mark which AIs are installed and add any other supported ones found on this Mac.
+  const pickerId = useId()
+  const [scanVersion, setScanVersion] = useState(0)
+  const [scanning, setScanning] = useState(false)
+  const [scanFailed, setScanFailed] = useState(false)
   useEffect(() => {
-    invoke<FoundTool[]>('agent_scan').then(found => {
-      setOthers(found.filter(f => f.state === 'detected'))
+    if (step !== 'new' && step !== 'import') return
+    let active = true
+    setScanning(true)
+    setScanFailed(false)
+    void invoke<FoundTool[]>('agent_scan').then(found => {
+      if (!active) return
+      setOthers(found.filter(tool => tool.state === 'detected'))
       setAgents(rows => {
-      const has = (id: string) => found.some(f => f.id === id && f.state === 'ready')
-      const hintFor = (id: string) => found.find(f => f.id === id && f.state === 'needs-agent')?.hint
-      const known = rows.map(r => ({ ...r, installed: has(r.id), hint: hintFor(r.id) }))
-      // Start with whichever of Claude or Codex is installed, Claude first.
-      if (!known.some(r => r.on && r.installed)) {
-        const first = known.find(r => r.installed)
-        if (first) known.forEach(r => { r.on = r === first })
+        const byId = new Map(found.map(tool => [tool.id, tool]))
+        const ids = [...new Set([...starters, ...found.filter(tool => tool.state !== 'detected').map(tool => tool.id)])]
+        const next = ids.map(id => {
+          const tool = byId.get(id)
+          const previous = rows.find(row => row.id === id)
+          const installed = tool?.state === 'ready'
+          return { ...previous, id, platform: platforms[id] ?? tool?.name ?? id,
+            installed, on: installed && Boolean(previous?.on), hint: tool?.hint || undefined }
+        })
+        if (!rows.some(row => row.installed !== null) && !next.some(row => row.on)) {
+          const first = next.find(row => row.installed)
+          if (first) first.on = true
+        }
+        return next
+      })
+      for (const tool of found.filter(tool => tool.state === 'ready' && starters.includes(tool.id))) {
+        void invoke<{ signed_in: boolean | null }>('agent_status', { agent: tool.id })
+          .then(status => { if (active) setAgents(rows => rows.map(row => row.id === tool.id ? { ...row, signedIn: status.signed_in } : row)) })
+          .catch(() => undefined)
       }
-      // Other tools ThoughtWeb can run show up too, including ones whose app is here without its agent.
-      const extra = found.filter(f => f.state !== 'detected' && !rows.some(r => r.id === f.id))
-        .map(f => ({ id: f.id, platform: platforms[f.id] ?? f.name, on: false, installed: f.state === 'ready', hint: f.state === 'needs-agent' ? f.hint : undefined }))
-      return [...known, ...extra]
-    })}).catch(() => {})
-    // Checking sign-in runs each CLI, so it happens after the list shows.
-    for (const id of ['claude', 'codex']) {
-      invoke<{ path: string | null; signed_in: boolean | null }>('agent_status', { agent: id })
-        .then(status => setAgents(rows => rows.map(r => r.id === id ? { ...r, signedIn: status.signed_in } : r))).catch(() => {})
-    }
-  }, [])
+    }).catch(() => { if (active) setScanFailed(true) })
+      .finally(() => { if (active) setScanning(false) })
+    return () => { active = false }
+  }, [step, scanVersion])
   async function signIn(id: string) {
     setAgents(rows => rows.map(r => r.id === id ? { ...r, signingIn: true } : r))
     try {
@@ -101,7 +115,7 @@ export function StartScreen({ workspaces, initial, current, open, created, close
   }
   async function create(event: FormEvent) {
     event.preventDefault()
-    const chosen = agents.filter(a => a.on)
+    const chosen = agents.filter(a => a.on && a.installed)
     if (!name.trim() || (where === 'existing' && !folder) || !chosen.length) { setError(where === 'existing' ? 'Add a name, a folder, and at least one AI.' : 'Add a name and at least one AI.'); return }
     setWorking(true)
     setError('')
@@ -130,7 +144,8 @@ export function StartScreen({ workspaces, initial, current, open, created, close
       open(saved.id)
     } catch (e) { setError(String(e)) } finally { setWorking(false) }
   }
-  const projects = workspaces.filter(w => !w.error)
+  const projects = workspaces.filter(w => !w.error && !w.sample)
+  const sample = workspaces.find(w => w.id === 'startup-ideas' && w.sample && !w.error)
   return <div className="start-screen">
     <div className="start-drag" data-tauri-drag-region />
     <div className="start-glow" aria-hidden />
@@ -151,6 +166,11 @@ export function StartScreen({ workspaces, initial, current, open, created, close
           </button>)}
           {projects.length > 4 || allProjects ? <button type="button" className="start-all" onClick={() => allProjects ? allProjects() : setStep('open')}>All {projects.length} projects <ArrowRight size={12} /></button> : null}
         </section>}
+        {sample && <button type="button" className="start-card" onClick={() => open(sample.id)}>
+          <span className="start-card-icon"><FolderOpen size={18} /></span>
+          <span><strong>Try a sample project</strong><small>Find a saved decision and open its source. No AI setup needed.</small></span>
+          <ArrowRight size={16} />
+        </button>}
         <div className="start-pair">
           <button className="start-card" onClick={() => setStep('new')}>
             <span className="start-card-icon"><Plus size={18} /></span>
@@ -162,6 +182,7 @@ export function StartScreen({ workspaces, initial, current, open, created, close
           </button>
         </div>
       </div>
+      <SetupCheck />
       <LocalSetup />
       <div className="start-links">
         <button className="start-skip" onClick={() => void invoke<string>('install_cli').then(path => setCliNote(`Installed at ${path}. AI agents can now run \`bridge\`.`)).catch(e => setCliNote(String(e)))}>Install the bridge command</button>
@@ -172,7 +193,7 @@ export function StartScreen({ workspaces, initial, current, open, created, close
     {step === 'open' && <section className="start-panel">
       <button className="start-back" onClick={() => setStep('home')}><ArrowLeft size={15} /> Back</button>
       <h2>Open a project</h2>
-      <div className="start-list">{projects.map(w => <button key={w.id} className="start-row" onClick={() => open(w.id)}>
+      <div className="start-list">{workspaces.filter(w => !w.error).map(w => <button key={w.id} className="start-row" onClick={() => open(w.id)}>
         <span className="start-row-icon"><FolderGit2 size={17} /></span>
         <span><strong>{w.name}</strong>{w.sample && <small>Sample</small>}</span>
         {w.id === current && <em>Open now</em>}
@@ -205,18 +226,26 @@ export function StartScreen({ workspaces, initial, current, open, created, close
           {git && <span className="field-hint">{!git.exists ? 'No folder at that path.' : git.repository && git.head ? `Git repository · version 1 will be ${git.head}` : 'Bridge will save the current files in a local Git commit for version 1.'}</span>}
         </>}
       </div>
-      <fieldset className="field choice-list"><legend>Your AIs <span className="field-hint">Start with Claude or Codex. Other tools, like Cursor, show up here once they're installed.</span></legend>
-        {agents.map((a, index) => <div key={a.id} className={`choice agent-choice${a.on ? '' : ' off'}`}>
-          <input type="checkbox" checked={a.on} aria-label={`Use ${a.platform}`} onChange={e => setAgents(list => list.map((x, i) => i === index ? { ...x, on: e.target.checked } : x))} />
-          <span className="agent-platform">{a.platform}</span>
-          {a.installed === false && a.hint ? <button type="button" className="button subtle agent-signin" onClick={() => setShowHint(v => v === a.id ? '' : a.id)}>App found · get its agent</button>
-            : a.installed === false ? <small className="agent-missing">Not found on this Mac</small>
-            : a.signingIn ? <small className="agent-found">Finish signing in in your browser…</small>
-            : a.signedIn === false ? <button type="button" className="button subtle agent-signin" onClick={() => void signIn(a.id)}>Sign in</button>
-            : a.signedIn ? <small className="agent-ready"><Check size={12} /> Ready</small>
-            : <small className="agent-found">{a.installed && !starters.includes(a.id) ? 'Found on this Mac' : ''}</small>}
-          {showHint === a.id && a.hint && <AgentHint text={a.hint} />}
-        </div>)}
+      <fieldset className="field choice-list"><legend>Your AIs</legend>
+        <div className="agent-scan-row">
+          <span className="field-hint" role="status">{scanning ? 'Looking for AI tools on this Mac…' : scanFailed ? 'Couldn’t scan for AI tools.' : 'Choose which installed AIs to add.'}</span>
+          <button type="button" className="link-button" disabled={scanning} onClick={() => setScanVersion(version => version + 1)}>Scan again</button>
+        </div>
+        {agents.map(a => {
+          const inputId = `${pickerId}-${a.id}`
+          return <div key={a.id} className={`choice agent-choice${a.on ? '' : ' off'}${a.installed ? ' selectable' : ''}`}>
+            <input id={inputId} type="checkbox" checked={a.on && a.installed === true} disabled={!a.installed} aria-label={`Use ${a.platform}`}
+              onChange={event => { const on = event.currentTarget.checked; setAgents(list => list.map(row => row.id === a.id ? { ...row, on } : row)) }} />
+            <label className="agent-platform" htmlFor={inputId}>{a.platform}</label>
+            {a.installed === false && a.hint ? <button type="button" className="button subtle agent-signin" aria-expanded={showHint === a.id} onClick={() => setShowHint(v => v === a.id ? '' : a.id)}>Get CLI</button>
+              : a.installed === false ? <small className="agent-missing">Not found on this Mac</small>
+              : a.signingIn ? <small className="agent-found">Finish signing in in your browser…</small>
+              : a.signedIn === false ? <button type="button" className="button subtle agent-signin" onClick={() => void signIn(a.id)}>Sign in</button>
+              : a.signedIn ? <small className="agent-ready"><Check size={12} /> Ready</small>
+              : a.installed && <small className="agent-found">CLI found</small>}
+            {showHint === a.id && a.hint && <AgentHint text={a.hint} />}
+          </div>
+        })}
         {others.length > 0 && <p className="agent-others">Also on this Mac: {others.map(o => o.name).join(', ')}. Bridge can't run {others.length === 1 ? 'it' : 'these'} yet.</p>}
       </fieldset>
       {error && <p className="error" role="alert">{error}</p>}

@@ -517,22 +517,21 @@ pub struct BotReplay {
 }
 
 #[tauri::command]
-pub async fn bot_replay(workspace: String, day: String, percent: f64, compare: Option<f64>) -> Result<BotReplay, String> {
+pub async fn bot_replay(workspace: String, project: String, day: String, percent: f64, compare: Option<f64>) -> Result<BotReplay, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if workspace != "trading-bot" || ![Some(percent), compare].into_iter().flatten().all(|p| (0.0..=100.0).contains(&p)) {
+        if ![Some(percent), compare].into_iter().flatten().all(|p| (0.0..=100.0).contains(&p)) {
             return Err("Invalid Bot replay request.".into());
         }
         let date = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").map_err(|_| "Use a valid session date.")?;
-        let snapshot = dirs::data_dir().ok_or("Could not locate local application data.")?
-            .join("Bridge Replay").join(format!("{date}.json"));
-        if !snapshot.is_file() {
-            return Err(format!("No local snapshot for {date}. Bridge Replay needs that day's saved one-minute candles and pre-open OI. No download was attempted."));
-        }
         let store = Store::open(thoughtweb::root().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let graph = store.load(&workspace).map_err(|e| e.to_string())?;
+        let linked = graph.projects.iter().find(|item| item.id == project && item.local_replay)
+            .ok_or("Enable the local replay adapter for this linked project first.")?;
         let folder = store.workspace_folder(&workspace).map_err(|e| e.to_string())?;
-        let script = graph.projects.iter().map(|project| thoughtweb::paths::local_path(&folder, project).join("live/bridge_replay.py"))
-            .find(|path| path.is_file()).ok_or("Link the updated OI Levels folder to Bot first.")?;
+        let script = thoughtweb::paths::local_path(&folder, linked).join("live/bridge_replay.py");
+        if !script.is_file() { return Err("This linked project does not have a local replay adapter.".into()); }
+        let snapshot = folder.join("replay-snapshots").join(format!("{date}.json"));
+        if !snapshot.is_file() { return Err(format!("No local replay snapshot for {date} in this workspace.")); }
         let mut command = std::process::Command::new("/usr/bin/python3");
         command.env_clear().arg("-B").arg(&script).arg(snapshot).arg(date.to_string()).arg(percent.to_string()).arg("--bridge");
         if let Some(prior) = compare {

@@ -556,6 +556,9 @@ fn run() -> Result<()> {
                 name,
                 path: path.to_str().ok_or("Path must be UTF-8")?.into(),
                 repository,
+                index_files: false,
+                share_chat_context: false,
+                local_replay: false,
             };
             let project_id = project.id.clone();
             graph.projects.push(project);

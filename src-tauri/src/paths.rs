@@ -34,7 +34,7 @@ mod tests {
     #[test]
     fn overrides_the_project_path_on_this_computer() {
         let dir = tempfile::tempdir().unwrap();
-        let project = crate::Project { id: "p".into(), name: "P".into(), path: "/original".into(), repository: String::new() };
+        let project = crate::Project { id: "p".into(), name: "P".into(), path: "/original".into(), repository: String::new(), index_files: false, share_chat_context: false, local_replay: false };
         assert_eq!(super::local_path(dir.path(), &project), std::path::PathBuf::from("/original"));
         super::set_local_path(dir.path(), "p", std::path::Path::new("/elsewhere")).unwrap();
         assert_eq!(super::local_path(dir.path(), &project), std::path::PathBuf::from("/elsewhere"));

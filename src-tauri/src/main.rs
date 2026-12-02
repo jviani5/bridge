@@ -7,8 +7,11 @@ mod agents;
 mod history;
 mod local;
 mod memory;
+mod outside;
+mod setup;
 mod files;
 mod publish;
+mod checkpoints;
 mod cache;
 mod models;
 mod preview;
@@ -111,6 +114,7 @@ fn reveal_project(app: tauri::AppHandle, workspace: String) -> Response<()> {
         .reveal_item_in_dir(thoughtweb::paths::local_path(&folder, project))
         .map_err(|error| error.to_string())
 }
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -118,6 +122,8 @@ fn main() {
         .manage(agents::Runs::default())
         .setup(|app| {
             local::stop_leftovers();
+            // Every change that touched files gets backed up to GitHub, whichever project is open: at launch and every 5 minutes.
+            std::thread::spawn(|| loop { checkpoints::sweep_all(); std::thread::sleep(std::time::Duration::from_secs(300)); });
             let handle = app.handle().clone();
             let watcher = thoughtweb::root().and_then(|path| {
                 Store::open(path.clone())?;
@@ -173,8 +179,15 @@ fn main() {
             local::local_open_questions,
             models::ai_models,
             publish::draft_state,
+            checkpoints::project_checkpoints,
+            outside::outside_state,
+            outside::update_from_outside,
+            outside::ensure_project_conventions, setup::setup_check, setup::install_git,
+            checkpoints::project_checkout_history,
+            checkpoints::checkout_pending_push,
+            checkpoints::push_checkout,
+            checkpoints::fetch_checkpoint,
             files::project_text_files,
-            publish::push_draft,
             publish::merge_draft,
             cache::cache_read,
             cache::cache_write,

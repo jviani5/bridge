@@ -21,6 +21,7 @@ function VisualActions({ draft, path, html, label }: { draft: string; path: stri
 }
 
 function ChatImage({ workspace, draft, source, alt }: { workspace: string; draft: string; source?: string; alt: string }) {
+  const { streaming } = useContext(DraftContext)
   const [image, setImage] = useState<{ url: string; width: number; height: number; path: string }>()
   const [unavailable, setUnavailable] = useState(false)
   useEffect(() => {
@@ -58,7 +59,7 @@ function ChatImage({ workspace, draft, source, alt }: { workspace: string; draft
       active = false
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [workspace, draft, source])
+  }, [workspace, draft, source, streaming])
 
   if (!image || unavailable) return <span className="chat-visual chat-image-status">{alt ? `${alt} · ` : ''}{unavailable ? 'Image unavailable' : 'Loading image…'}</span>
   const file: VisualSource = { draft, path: image.path, html: false, name: image.path.split('/').at(-1) || 'Visual' }
@@ -68,7 +69,7 @@ function ChatImage({ workspace, draft, source, alt }: { workspace: string; draft
   </span>
 }
 
-const DraftContext = createContext<{ workspace: string; draft: string; openHistory?: (id: string) => void; openVisual?: (file: VisualSource) => void; saveVisual?: (file: VisualSource, version?: string) => void; suggestVersion?: (file: VisualSource) => { id: string; title: string } | undefined }>({ workspace: '', draft: '' })
+const DraftContext = createContext<{ workspace: string; draft: string; streaming?: boolean; openHistory?: (id: string) => void; openVisual?: (file: VisualSource) => void; saveVisual?: (file: VisualSource, version?: string) => void; suggestVersion?: (file: VisualSource) => { id: string; title: string } | undefined }>({ workspace: '', draft: '' })
 const chartPath = /\.(?:png|jpe?g|gif|webp|svg|html?)$/i
 const localLink = (url: string) => url.startsWith('file:///') || (!/^[a-z][a-z0-9+.-]*:/i.test(url) && !url.startsWith('//'))
 function chartMarkup(text: string) {
@@ -174,7 +175,7 @@ function useReplyReveal(text: string, streaming: boolean) {
 }
 
 export const ChatReply = memo(function ChatReply({ workspace, draft, text, streaming = false, openHistory, openVisual, saveVisual, suggestVersion }: { workspace: string; draft: string; text: string; streaming?: boolean; openHistory?: (id: string) => void; openVisual?: (file: VisualSource) => void; saveVisual?: (file: VisualSource, version?: string) => void; suggestVersion?: (file: VisualSource) => { id: string; title: string } | undefined }) {
-  const context = useMemo(() => ({ workspace, draft, openHistory, openVisual, saveVisual, suggestVersion }), [workspace, draft, openHistory, openVisual, saveVisual, suggestVersion])
+  const context = useMemo(() => ({ workspace, draft, streaming, openHistory, openVisual, saveVisual, suggestVersion }), [workspace, draft, streaming, openHistory, openVisual, saveVisual, suggestVersion])
   const visible = useReplyReveal(text, streaming)
   const { metrics, rest } = useMemo(() => splitMetrics(visible), [visible])
   return <DraftContext.Provider value={context}>

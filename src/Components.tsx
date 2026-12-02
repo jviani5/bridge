@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { ArrowRight, ChevronRight, CircleHelp, RefreshCw, X } from 'lucide-react'
+import { ChevronRight, RefreshCw, X } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { embedNow, similarity } from './localModel'
 import { plain, type SearchItem } from './Search'
@@ -42,10 +42,11 @@ const kindWords: Record<SearchItem['kind'], string> = { era: 'Era', chat: 'Chat'
 const statusWords: Record<string, string> = { current: 'Current', kept: 'Kept', superseded: 'Replaced', rejected: 'Ruled out', archived: 'Archived', info: 'Finding' }
 
 /** Asks the local AI to map the project. Earlier hand moves carry over. */
-export async function makeProjectMap(project: string, items: SearchItem[], previous?: ProjectMap): Promise<ProjectMap> {
+export async function makeProjectMap(project: string, items: SearchItem[], previous?: ProjectMap, step: (label: string) => void = () => undefined): Promise<ProjectMap> {
+  step(`Step 1 of 3: writing the ${project} overview and components`)
   const sources = [...items].sort(newestFirst).slice(0, 60)
   const reply = await invoke<{ overview: string; components: { name: string; summary: string; records: number[] }[] }>('local_project_map', {
-    project, existing: previous?.components.map(c => c.name) ?? [], sources: sources.map(item => ({ title: `${kindWords[item.kind]}: ${item.title}`, date: day(item.at), text: `${item.status ? `${statusWords[item.status] ?? item.status}. ` : ''}${item.text}` })),
+    project, existing: previous?.components.map(c => c.name) ?? [], previous: previous?.overview ?? '', sources: sources.map(item => ({ title: `${previous?.overview && !previous.sources.includes(item.id) ? 'NEW ' : ''}${kindWords[item.kind]}: ${item.title}`, date: day(item.at), text: `${item.status ? `${statusWords[item.status] ?? item.status}. ` : ''}${item.text}` })),
   })
   const seen = new Set<string>()
   const components = reply.components.flatMap(c => {
@@ -60,6 +61,7 @@ export async function makeProjectMap(project: string, items: SearchItem[], previ
   // and its records join the closest real component below.
   for (let i = components.length - 1; i >= 0; i--) if (sameComponent(components[i].name, project)) { seen.delete(components[i].id); components.splice(i, 1) }
   // The model files only the clearest records; the rest join the component they're closest to in meaning.
+  step('Step 2 of 3: sorting records into components')
   const filed = new Set(components.flatMap(c => c.items))
   const rest = items.filter(item => !filed.has(item.id))
   const vectors = rest.length && components.length ? await embedNow([
@@ -78,10 +80,21 @@ export async function makeProjectMap(project: string, items: SearchItem[], previ
     seen.add(part.id)
     components.push({ ...part, items: part.items.filter(id => known.has(id)) })
   }
+  // A record keeps the component it was already in, so a refresh doesn't shuffle the counts: the model and the
+  // meaning match only place records that are new or weren't filed before.
+  const present = new Set(components.map(c => c.id))
+  // A record listed under two components keeps both.
+  const placed = new Map<string, Set<string>>()
+  for (const part of previous?.components ?? []) if (present.has(part.id)) for (const id of part.items) if (known.has(id)) placed.set(id, (placed.get(id) ?? new Set()).add(part.id))
+  for (const c of components) {
+    c.items = [...new Set(c.items)].filter(id => placed.get(id)?.has(c.id) ?? true)
+    for (const [id, homes] of placed) if (homes.has(c.id) && !c.items.includes(id)) c.items.push(id)
+  }
   const order = new Map((previous?.components ?? []).map((part, i) => [part.id, i]))
   components.sort((a, b) => (order.get(a.id) ?? 1000) - (order.get(b.id) ?? 1000))
   const moves = Object.fromEntries(Object.entries(previous?.moves ?? {}).filter(([, to]) => to === '' || seen.has(to)))
   const map: ProjectMap = { at: new Date().toISOString(), sources: [...sources.map(item => item.id), ...rest.map(item => item.id)], overview: reply.overview.trim(), components, moves }
+  step('Step 3 of 3: updating open questions')
   map.questions = await checkQuestions(project, map, sources, previous?.questions ?? []).catch(() => previous?.questions ?? [])
   return map
 }
@@ -209,13 +222,16 @@ export function ComponentHistory({ map, component, items, move, open }: {
   </section>
 }
 
+const overviewSentences = new Intl.Segmenter('en', { granularity: 'sentence' })
+const outstandingWork = /^\s*still open:|\b(?:plans? to|planning to|planned (?:for|work)|still (?:(?:has|have) (?:open|unanswered) questions|needs? to|testing|evaluating|validating|working on|in (?:testing|progress))|under (?:test|review)|currently (?:testing|evaluating|validating)|not yet (?:implemented|built|tested|validated)|(?:testing|validation|implementation) (?:is |remains )?(?:ongoing|pending|in progress)|next steps?\s*(?:are\b|include\b|(?=:)))/i
+
 /** The overview paragraph: component names open that component, [n] opens the record it cites. */
 function Linked({ map, items, openComponent, open }: { map: ProjectMap; items: SearchItem[]; openComponent: (id: string) => void; open: (ref: string) => void }) {
   const byId = new Map(items.map(item => [item.id, item]))
   const names = [...map.components].sort((a, b) => b.name.length - a.name.length)
   const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const pattern = new RegExp(`(\\[\\d+\\]${names.map(c => `|\\b${escape(c.name)}\\b`).join('')})`, 'gi')
-  return <p className="overview-text">{map.overview.split(pattern).map((part, i) => {
+  const renderLinks = (text: string) => text.split(pattern).map((part, i) => {
     if (i % 2 === 0) return part
     const n = /^\[(\d+)\]$/.exec(part)?.[1]
     if (n) {
@@ -224,7 +240,12 @@ function Linked({ map, items, openComponent, open }: { map: ProjectMap; items: S
     }
     const c = map.components.find(c => c.name.toLowerCase() === part.toLowerCase())
     return c ? <button key={i} type="button" className="overview-link" title={c.summary} onClick={() => openComponent(c.id)}>{part}</button> : part
-  })}</p>
+  })
+  return <p className="overview-text">{Array.from(overviewSentences.segment(map.overview), ({ segment, index }) =>
+    segment.split(/(?<=;)|(?=,?\s+(?:but|while|and|however)\s+(?:(?:we|they|it|Bridge|the team)(?:[’'](?:re|s|ve|ll))?\s+|(?:still|currently|not yet)\s+))/i).map((clause, i) =>
+      <span key={`${index}-${i}`} className={outstandingWork.test(clause) ? 'overview-outstanding' : undefined}>{renderLinks(clause)}</span>
+    )
+  )}</p>
 }
 
 /** What was saved since the last visit: one line that opens into the list, newest first, each title once. */
@@ -233,14 +254,14 @@ function SinceLastVisit({ since, items, open }: { since: string; items: SearchIt
   const [expanded, setExpanded] = useState(false)
   const after = dateOf(since)
   const seenTitles = new Set<string>()
-  const fresh = items.filter(item => item.kind !== 'file' && !/^\d{4}-\d{2}$/.test(item.at) && dateOf(item.at) > after).sort(newestFirst)
+  const fresh = items.filter(item => (item.kind === 'version' || (item.kind === 'era' && ['current', 'kept'].includes(item.status ?? ''))) && !/^\d{4}-\d{2}$/.test(item.at) && dateOf(item.at) > after).sort(newestFirst)
     .filter(item => { const key = item.title.trim().toLowerCase(); if (seenTitles.has(key)) return false; seenTitles.add(key); return true })
   if (hidden || !fresh.length) return null
   return <section className={`since-visit${expanded ? ' open' : ''}`}>
     <header>
       <button type="button" className="since-toggle" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
         <ChevronRight size={14} aria-hidden="true" />
-        <span className="since-when">New since {day(since)}</span>
+        <span className="since-when">What we’ve built since your last visit</span>
         <span className="since-counts">{fresh.length} {fresh.length === 1 ? 'change' : 'changes'}</span>
       </button>
       <button type="button" className="icon-button" aria-label="Hide" title="Hide" onClick={() => setHidden(true)}><X size={13} /></button>
@@ -255,40 +276,11 @@ function SinceLastVisit({ since, items, open }: { since: string; items: SearchIt
   </section>
 }
 
-function Questions({ map, items, openComponent, open, ask }: {
-  map: ProjectMap; items: SearchItem[]; openComponent: (id: string) => void; open: (ref: string) => void; ask: (question: OpenQuestion) => void
-}) {
-  const questions = map.questions ?? []
-  const open_ = questions.filter(q => q.status === 'open')
-  const answered = questions.filter(q => q.status === 'answered' && q.by !== 'you')
-  if (!open_.length && !answered.length) return null
-  const part = (id?: string) => map.components.find(c => c.id === id)
-  return <section className="open-questions" aria-label="Open questions">
-    <header><CircleHelp size={15} aria-hidden="true" /><h3>Open questions</h3><small>What a next run could settle</small></header>
-    {!open_.length && <p className="muted">Nothing open right now.</p>}
-    <ol>{open_.map(q => <li key={q.id}>
-      <p>{q.text}</p>
-      <div className="q-foot">
-        {part(q.component) && <button type="button" className="q-part" onClick={() => openComponent(q.component!)}>{part(q.component)!.name}</button>}
-        <button type="button" className="q-ask" onClick={() => ask(q)} title="Put this question in the box below, with its history attached">Ask AI <ArrowRight size={12} /></button>
-      </div>
-    </li>)}</ol>
-    {answered.length > 0 && <details className="q-answered"><summary>Reviewed questions · {answered.length}</summary>
-      <ul>{answered.map(q => <li key={q.id}>
-        <p>{q.text}</p>
-        {q.answer && <small>{q.answer}</small>}
-        {q.ref && items.some(item => item.ref === q.ref) && <button type="button" className="text-link" onClick={() => open(q.ref!)}>See the record</button>}
-      </li>)}</ul>
-    </details>}
-  </section>
-}
-
-export function ProjectOverview({ name, map, items, mapping, error, refresh, openComponent, open, since, ask }: {
+export function ProjectOverview({ name, map, items, mapping, error, refresh, openComponent, open, since }: {
   name: string; map?: ProjectMap; items: SearchItem[]; mapping: boolean; error: string; refresh?: () => void
   openComponent: (id: string) => void; open: (ref: string) => void
   /** When this project was last opened before now, for "since you were last here". */
   since?: string
-  ask: (question: OpenQuestion) => void
 }) {
   const fresh = unmapped(map, items).length
   return <section className="component-history project-overview" aria-label="Project overview">
@@ -298,7 +290,6 @@ export function ProjectOverview({ name, map, items, mapping, error, refresh, ope
       : <p className="overview-text muted">{mapping ? 'The local AI is reading this project’s history to write its overview…'
         : items.length ? 'No overview yet. The local AI writes one from the project’s eras, chats, versions and evidence.'
           : 'Nothing saved yet. Describe what to build in the box below; the overview is written once there is history to read.'}</p>}
-    {map && <Questions map={map} items={items} openComponent={openComponent} open={open} ask={ask} />}
     <footer className="overview-footer">
       {refresh && <button className="button subtle" type="button" disabled={mapping} onClick={refresh}>
         <RefreshCw size={13} className={mapping ? 'spin' : undefined} /> {mapping ? 'Mapping…' : map ? 'Refresh overview' : 'Write overview'}</button>}

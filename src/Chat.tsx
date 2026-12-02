@@ -427,45 +427,41 @@ function SimilarPrompts({ prompt, at, pool, startOpen, jump, renderPast }: { pro
   </div>
 }
 
-type DraftState = { remote: boolean; protected: boolean; exists: boolean; pushed: boolean; merged: boolean; flagged: string[]; main: string }
-/**
- * Where a part's code is: only on this Mac, on GitHub as the chat's draft branch, or in main, with the next step as a
- * button. Files that look like data are named and need a second click before they go to GitHub.
- */
-function DraftSync({ view }: { view: ChapterView }) {
+type DraftState = { remote: boolean; exists: boolean; pushed: boolean; merged: boolean; main: string }
+type Promotion = { kind: 'complete'; message: string } | { kind: 'conflict'; main: string; files: string[] }
+
+function DraftSync({ view, fallback }: { view: ChapterView; fallback?: string }) {
   const commit = view.turns.at(-1)?.commit
   const branch = `draft/${view.thread.id}`
+  const { workspace, project } = view.thread
   const [state, setState] = useState<DraftState>()
-  const [busy, setBusy] = useState('')
+  const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
-  const [confirm, setConfirm] = useState<'push' | 'merge' | null>(null)
-  const load = () => { if (view.thread.project) void invoke<DraftState>('draft_state', { workspace: view.thread.workspace, project: view.thread.project, branch, commit }).then(setState).catch(() => undefined) }
-  useEffect(load, [branch, commit])
-  if (!state || !state.exists) return null
-  async function act(kind: 'push' | 'merge', allowed: string[]) {
-    if (state!.flagged.length && !allowed.length) { setConfirm(kind); return }
-    setConfirm(null); setBusy(kind); setNote('')
+  const [conflict, setConflict] = useState<Extract<Promotion, { kind: 'conflict' }>>()
+  const load = () => { if (project) void invoke<DraftState>('draft_state', { workspace, project, branch, commit }).then(setState).catch(() => undefined) }
+  useEffect(load, [workspace, project, branch, commit])
+  if (!state?.exists) return fallback ? <span>{fallback}</span> : null
+  async function makeMain() {
+    setBusy(true); setNote(''); setConflict(undefined)
     try {
-      setNote(await invoke<string>(kind === 'push' ? 'push_draft' : 'merge_draft', { workspace: view.thread.workspace, project: view.thread.project, branch, allowed, label: view.label }))
-    } catch (error) { setNote(String(error)) } finally { setBusy(''); load() }
+      const result = await invoke<Promotion>('merge_draft', { workspace, project, branch, commit, label: view.label })
+      if (result.kind === 'conflict') setConflict(result)
+      else setNote(result.message)
+    } catch (error) { setNote(String(error)) } finally { setBusy(false); load() }
   }
-  // Plain words: where this work is now, and what each step does, without Git terms.
-  const where = state.protected || !state.remote ? 'saved on this Mac'
-    : state.merged ? 'in the main version on GitHub' : state.pushed ? 'backed up to GitHub' : 'saved on this Mac only'
+  const where = state.merged ? `In ${state.main} on GitHub` : state.pushed ? 'Backed up to GitHub' : 'Saved on this Mac'
   return <div className="draft-sync">
-    <span className="draft-where" title={state.protected ? 'OI Levels stays on this Mac.' : !state.remote ? 'This project has no GitHub repository linked.' : undefined}>{where}</span>
-    {state.remote && !state.protected && !state.merged && <span className="draft-actions">
-      {!state.pushed && <button type="button" className="draft-link" disabled={Boolean(busy)} title="Copies this chat's work to GitHub as a draft. The main version isn't changed."
-        onClick={() => void act('push', [])}>{busy === 'push' ? 'Backing up…' : 'Back up to GitHub'}</button>}
-      <button type="button" className="draft-link" disabled={Boolean(busy)} title={`Makes this the main version (${state.main}) on GitHub, the one other Macs and people get. Your project folder isn't touched.`}
-        onClick={() => void act('merge', [])}>{busy === 'merge' ? 'Updating main…' : 'Make it the main version'}</button>
-    </span>}
-    {confirm && <div className="draft-confirm">
-      <span>{state.flagged.join(', ')} {state.flagged.length === 1 ? 'looks' : 'look'} like data, which Bridge normally keeps off GitHub. Send {state.flagged.length === 1 ? 'it' : 'them'} anyway?</span>
-      <button type="button" className="button subtle" onClick={() => void act(confirm, state.flagged)}>Yes, include {state.flagged.length === 1 ? 'it' : 'them'}</button>
-      <button type="button" className="button subtle" onClick={() => setConfirm(null)}>Cancel</button>
+    <span className="draft-where">{where}</span>
+    {commit && state.remote && !state.merged &&
+      <button type="button" className="draft-link" disabled={busy} onClick={() => void makeMain()}>
+        {busy ? 'Checking main…' : 'Make this main'}
+      </button>}
+    {conflict && <div className="draft-confirm" role="status">
+      <strong>Conflicts with {conflict.main}</strong>
+      {conflict.files.length > 0 && <ul>{conflict.files.map(file => <li key={file}>{file}</li>)}</ul>}
+      <span>Resolve these changes in the chat and then try again.</span>
     </div>}
-    {note && <small className="draft-note">{note}</small>}
+    {note && <small className="draft-note" role="status">{note}</small>}
   </div>
 }
 
@@ -475,6 +471,31 @@ function ConversationPart({ view, projectPath, renderReply, actions, footer, cur
 }) {
   const files = useFiles(projectPath, view.range)
   const last = view.turns.at(-1)
+  const restoredVersion = view.turns.length === 1 && last?.speaker === 'Bridge'
+    ? /^Revert to “(.+)”$/.exec(last.prompt)?.[1]
+    : undefined
+  const restoreDetails = restoredVersion && last
+    ? /^Restored the code to how it was after “.+” \(([0-9a-f]+)\)\. Everything after it stays in the history above\.\s*(.*)$/s.exec(last.reply)
+    : null
+  if (restoredVersion && restoreDetails && last && !view.node && !actions.some(action => action.run)) {
+    const restoreNote = restoreDetails[2]
+    return <section className="convo-part restore-event" id={`chapter-${view.chapter.id}`}>
+      <div className="restore-heading" id={turnAnchor(last)}>
+        <Undo2 size={16} aria-hidden="true" />
+        <strong>Restored {restoredVersion}</strong>
+        <small>{dayLabel(last.at ?? view.chapter.at)}</small>
+      </div>
+      <div className="restore-details">
+        {!!files?.length && <span title={files.map(file => file.path).join('\n')}>
+          {files.slice(0, 2).map(file => file.path.split('/').at(-1)).join(', ')}{files.length > 2 ? ` +${files.length - 2} files` : ''}
+        </span>}
+        <code title="Restored checkpoint">{restoreDetails[1]}</code>
+        {last.commit && <DraftSync key={last.commit} view={view} fallback={restoreNote === 'Saved to GitHub.' ? restoreNote : undefined} />}
+        {restoreNote && (!last.commit || restoreNote !== 'Saved to GitHub.') && <span>{restoreNote}</span>}
+      </div>
+      {footer}
+    </section>
+  }
   const changed = !view.running && Boolean(last?.commit) && (view.chips.length > 0 || !!files?.length || view.node)
   const chartOnly = Boolean(files?.length) && files!.every(f => f.path.startsWith('.bridge/visuals/'))
   const charts = view.running ? [] : (files ?? []).filter(f => f.status !== 'D' && /^\.bridge\/visuals\/.+\.(png|jpe?g|svg|webp)$/i.test(f.path)).map(f => f.path)
@@ -498,7 +519,7 @@ function ConversationPart({ view, projectPath, renderReply, actions, footer, cur
     {!view.running && last?.commit && <div className="convo-changed">
       {!chartOnly && !!files?.length && <span className="change-files" title={files.map(f => f.path).join('\n')}>
         Changed {files.slice(0, 2).map(f => f.path.split('/').at(-1)).join(', ')}{files.length > 2 ? ` +${files.length - 2}` : ''}</span>}
-      <DraftSync view={view} />
+      <DraftSync key={last.commit} view={view} />
     </div>}
     {changed && !chartOnly && view.node?.attachments.map(file => <Asset key={file.id} workspace={view.thread.workspace} file={file} />)}
     {!view.running && actions.some(action => action.run) && <div className="convo-actions">{actions.filter(action => action.run).map(action =>
@@ -527,7 +548,7 @@ export function ChatHistory({ graph, entries, thread, focus, select, projectPath
       ? <VersionRow key={entry.id} graph={graph} node={entry.node} open={open} select={() => select(entry.id)} revert={revert(entry)} tryFrom={tryFrom(entry)} prompts={versionPrompts(entry.node)} />
       : <ChapterBlock key={entry.id} view={entry.view} open={open} current={entry.id === lastChapter} projectPath={projectPath} select={() => select(entry.id)}
         renderReply={turn => renderReply(entry.view.thread, turn)} revert={entry.id === lastChapter ? undefined : revert(entry)} tryFrom={tryFrom(entry)!}
-        footer={entry.id === lastChapter ? current : undefined} />
+        footer={entry.id === thread?.promptChapter && entry.view.thread.id === thread.id ? current : undefined} />
   }
   // The conversation: every part in order, oldest first, newest at the bottom by the box.
   // A part whose only message wasn't kept has nothing left to show, so it leaves no empty divider behind.
@@ -581,11 +602,10 @@ export function ChatHistory({ graph, entries, thread, focus, select, projectPath
       })}
     </details> : null}
     {conversation.map((entry, i) => <ConversationPart key={entry.id} view={entry.view} projectPath={projectPath} current={entry.id === lastChapter}
-      renderReply={turn => renderReply(entry.view.thread, turn)} actions={actionsFor(entry)} footer={entry.id === lastChapter ? current : undefined}
+      renderReply={turn => renderReply(entry.view.thread, turn)} actions={actionsFor(entry)} footer={entry.id === thread?.promptChapter && entry.view.thread.id === thread.id ? current : undefined}
       previousSpeaker={conversation[i - 1]?.view.turns.at(-1)?.speaker} pastTurns={pastTurns} jump={jump} renderPast={renderPast} />)}
     {bringBack}
     {back !== null && <button type="button" className="jump-back" onClick={goBack}><CornerUpLeft size={13} /> Back to where you were</button>}
-    {!entries.some(e => e.kind === 'chapter' && e.view.thread.id === thread?.id) && current}
   </div>
 }
 

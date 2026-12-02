@@ -530,9 +530,14 @@ kbd { font: inherit; display: flex; align-items: center; flex: none; gap: 1px; h
 .start-row-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: var(--active); color: var(--text-2); }
 .folder-pick { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .field .folder-path { min-width: 0; flex: 1; font: 12px var(--mono); color: var(--text-2); }
-.agent-choice { gap: 12px; cursor: default; }
+.agent-scan-row { display: flex; align-items: center; gap: 12px; }
+.agent-choice { position: relative; gap: 12px; cursor: default; }
+.agent-choice.selectable .agent-platform::after { position: absolute; inset: 0; content: ""; cursor: pointer; }
+.agent-choice > input, .agent-choice .agent-signin { position: relative; z-index: 1; }
+.agent-choice:focus-within { outline: 1px solid var(--accent); outline-offset: 2px; }
+.agent-choice.selectable.off:hover { opacity: 1; border-color: var(--line-strong); }
 .agent-choice.off { opacity: .6; }
-.agent-choice .agent-platform { flex: none; width: 64px; font-weight: 600; }
+.agent-choice .agent-platform { flex: none; min-width: 76px; font-weight: 600; }
 .agent-choice .agent-missing, .agent-choice .agent-found { flex: none; text-align: left; }
 .agent-choice .agent-missing { color: #e0a050; }
 .agent-choice small { flex: 1; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1595,6 +1600,7 @@ button.decision-card:hover, .decision-card-open:hover { border-color: rgba(255, 
 .component-link i { flex: none; width: 15px; display: grid; place-items: center; }
 .component-link i::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: var(--faint); }
 .component-link[aria-pressed="true"] i::before { background: var(--accent); }
+.component-link.unread i::before { width: 7px; height: 7px; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .component-link small { flex: none; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .component-history { max-width: 760px; margin: 0 auto; padding: 18px clamp(14px, 4vw, 32px); }
 .component-history h2, .component-history h3 { margin: 0 0 12px; }
@@ -1927,7 +1933,21 @@ button.similar-prompt:hover { color: var(--accent-text); text-decoration: underl
 
 .component-chat-heading { display: grid; gap: 8px; margin: 10px 0 18px; }
 .component-chat-heading h2 { margin: 0; font-size: 22px; }
-.component-chat-heading summary { cursor: pointer; color: var(--muted); }
+.component-chat-heading summary { cursor: pointer; color: var(--muted); width: fit-content; padding-block: 4px; font-size: 13px; }
+.component-chat-heading + .chat-history { border-top: 1px solid var(--line); padding-top: 16px; }
+.convo-part.restore-event {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.restore-heading, .restore-details { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.restore-heading svg, .restore-heading small, .restore-details { color: var(--muted); }
+.restore-heading strong { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.restore-details { padding-left: 28px; font-size: 12px; }
+.restore-details .draft-sync { margin: 0; }
 .component-chat-heading select { max-width: 100%; width: fit-content; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); padding: 5px; }
 .bring-back-note code { margin: 0 3px; font: 11.5px var(--mono); padding: 1px 5px; border-radius: 5px; background: var(--raised-2); color: var(--text); }
 .local-busy { display: grid; gap: 3px; margin: 0 0 10px; padding: 8px 10px; border-radius: 8px; background: var(--raised); font-size: 11.5px; color: var(--text-2); }
@@ -1989,3 +2009,33 @@ button.similar-prompt:hover { color: var(--accent-text); text-decoration: underl
 .reply-metrics .metric-label { font-weight: 400; color: var(--muted); }
 /* Only Bridge moves the chat: the browser's own scroll anchoring fought it as lines loaded in. */
 .bridge-chat-scroll { overflow-anchor: none; }
+.draft-conversation[data-opening="settling"] { visibility: hidden; }
+@media (prefers-reduced-motion: no-preference) {
+  .draft-conversation[data-opening="ready"] { animation: conversation-reveal 140ms ease-out; }
+}
+@keyframes conversation-reveal {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.checkout-push { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px clamp(14px, 4vw, 42px); border-bottom: 1px solid var(--line); background: var(--panel); font-size: 13px; }
+.checkout-push > span { flex: 1 1 190px; color: var(--muted); overflow-wrap: anywhere; }
+.checkout-push strong { color: var(--text); }
+
+.overview-outstanding { color: #dbc5a4; }
+.overview-outstanding .overview-link { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+
+/* "Update Bridge with your outside work?" */
+.outside-shade { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 24px; background: rgba(0, 0, 0, .55); animation: fade-in .15s ease-out; }
+.outside-update { width: min(480px, 100%); padding: 22px 22px 18px; border-radius: 16px; background: #17171c; border: 1px solid var(--line-strong); box-shadow: 0 30px 80px -24px rgba(0, 0, 0, .9); }
+.outside-update h2 { margin: 0 0 8px; font-size: 18px; font-weight: 650; }
+.outside-update p { margin: 0 0 8px; font-size: 13px; line-height: 1.5; }
+.outside-update ul { margin: 0 0 12px; padding-left: 18px; font-size: 13.5px; line-height: 1.6; color: var(--text); }
+.outside-what { color: var(--muted); }
+.outside-what code { font: 11.5px var(--mono); padding: 1px 5px; border-radius: 5px; background: var(--raised-2); color: var(--text-2); }
+.outside-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+/* "Before you start": only when Git or an AI tool is missing. */
+.setup-check { width: min(520px, 100%); margin: 14px auto 0; padding: 12px 14px; border: 1px solid var(--line, rgba(255,255,255,.1)); border-radius: 10px; display: grid; gap: 8px; text-align: left; font-size: 13px; }
+.setup-check p { margin: 0; display: flex; align-items: center; gap: 12px; justify-content: space-between; color: var(--muted, #a1a1aa); }
+.setup-check .button { flex: none; }

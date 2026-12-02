@@ -1,9 +1,7 @@
-//! Where a chat's code is (only on this Mac, on GitHub as a draft branch, or in the main branch), and the two
-//! steps the user can take from the chat: push the draft, or add it to main. Both run only when clicked.
-//! OI Levels stays local. Files that look like data need the user's explicit OK, by name, before they go up.
-use crate::agents::{git, github_credentials, has_github_remote, looks_private, protected_github_project};
+//! Draft backup status and explicit promotion of a checkpoint to the main branch.
+use crate::agents::{git, github_credentials, has_github_remote, check_github_upload};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, process::Command};
 use thoughtweb::Store;
 
 pub(crate) fn project_dir(workspace: &str, project: &str) -> Result<PathBuf, String> {
@@ -27,84 +25,166 @@ fn with_github(dir: &Path, args: &[&str]) -> Result<String, String> {
     all.extend(args.iter().map(|a| a.to_string()));
     git(dir, &all.iter().map(String::as_str).collect::<Vec<_>>())
 }
-/// Files the draft would send that the data guard flags: data-like names, or over 5 MB.
-fn flagged(dir: &Path, branch: &str) -> Vec<String> {
-    let files = git(dir, &["log", "--name-only", "--format=", branch, "--not", "--remotes=origin"]).unwrap_or_default();
-    let mut out: Vec<String> = Vec::new();
-    for file in files.lines().filter(|l| !l.is_empty()) {
-        if out.iter().any(|f| f == file) { continue }
-        let big = git(dir, &["cat-file", "-s", &format!("{branch}:{file}")]).ok().and_then(|s| s.trim().parse::<u64>().ok()).is_some_and(|s| s > 5 * 1024 * 1024);
-        if looks_private(file) || big { out.push(file.to_string()) }
-    }
-    out
-}
-
 #[derive(Serialize)]
-pub struct DraftState { remote: bool, protected: bool, exists: bool, pushed: bool, merged: bool, flagged: Vec<String>, main: String }
+pub struct DraftState { remote: bool, exists: bool, pushed: bool, merged: bool, main: String }
 
 #[tauri::command]
 pub async fn draft_state(workspace: String, project: String, branch: String, commit: Option<String>) -> Result<DraftState, String> {
     tauri::async_runtime::spawn_blocking(move || {
         check_branch(&branch)?;
         let dir = project_dir(&workspace, &project)?;
-        let origin = git(&dir, &["config", "--get", "remote.origin.url"]).unwrap_or_default();
         let main = main_branch(&dir);
         let exists = git(&dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
         let at = commit.filter(|c| c.len() >= 7 && c.chars().all(|ch| ch.is_ascii_hexdigit())).unwrap_or_else(|| branch.clone());
         Ok(DraftState {
-            remote: has_github_remote(&dir), protected: protected_github_project(&origin), exists,
+            remote: has_github_remote(&dir), exists,
             pushed: ancestor(&dir, &at, &format!("refs/remotes/origin/{branch}")) || ancestor(&dir, &at, &format!("refs/remotes/origin/{main}")),
             merged: ancestor(&dir, &at, &format!("refs/remotes/origin/{main}")),
-            flagged: if exists { flagged(&dir, &branch) } else { vec![] }, main,
+            main,
         })
     }).await.map_err(|e| e.to_string())?
 }
 
-fn push(dir: &Path, branch: &str, allowed: &[String]) -> Result<(), String> {
-    let origin = git(dir, &["config", "--get", "remote.origin.url"])?;
-    if protected_github_project(&origin) { return Err("OI Levels stays on this Mac; Bridge doesn't push it.".into()) }
-    if !has_github_remote(dir) { return Err("This project has no GitHub repository linked.".into()) }
-    let blocked: Vec<String> = flagged(dir, branch).into_iter().filter(|f| !allowed.contains(f)).collect();
-    if !blocked.is_empty() { return Err(format!("Not pushed: {} look like data. Confirm them to push.", blocked.join(", "))) }
-    with_github(dir, &["push", "-q", "origin", &format!("refs/heads/{branch}:refs/heads/{branch}")]).map_err(|e| format!("The push failed: {e}"))?;
-    let _ = git(dir, &["update-ref", &format!("refs/remotes/origin/{branch}"), &format!("refs/heads/{branch}")]);
-    Ok(())
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Promotion {
+    Complete { message: String },
+    Conflict { main: String, files: Vec<String> },
 }
 
-#[tauri::command]
-pub async fn push_draft(workspace: String, project: String, branch: String, allowed: Vec<String>) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        check_branch(&branch)?;
-        let dir = project_dir(&workspace, &project)?;
-        push(&dir, &branch, &allowed)?;
-        Ok(format!("Pushed to GitHub as {branch}."))
-    }).await.map_err(|e| e.to_string())?
+/// Puts a commit into the main branch on GitHub without touching the project folder: a fast-forward when main
+/// hasn't moved, otherwise a merge commit. Conflicts stop it with nothing changed.
+pub(crate) fn promote(dir: &Path, local: &str, label: &str) -> Result<Promotion, String> {
+    let dir = dir.to_path_buf();
+    let local = local.to_string();
+    check_github_upload(&dir, &local)?;
+    let main = main_branch(&dir);
+    with_github(&dir, &["fetch", "-q", "origin", &format!("refs/heads/{main}:refs/remotes/origin/{main}")]).map_err(|e| format!("Couldn't read GitHub's {main}: {e}"))?;
+    let remote_main = format!("refs/remotes/origin/{main}");
+    if ancestor(&dir, &local, &remote_main) { return Ok(Promotion::Complete { message: format!("This work is already in {main}.") }) }
+    let target = if ancestor(&dir, &remote_main, &local) {
+        git(&dir, &["rev-parse", &local])?.trim().to_string()
+    } else {
+        let merge = Command::new("git").arg("-C").arg(&dir)
+            .args(["merge-tree", "--write-tree", "--name-only", "-z", &remote_main, &local])
+            .output().map_err(|e| format!("Could not check for conflicts: {e}"))?;
+        let output = String::from_utf8_lossy(&merge.stdout);
+        let mut fields = output.split('\0');
+        let tree = fields.next().unwrap_or_default();
+        if merge.status.code() == Some(1) && !tree.is_empty() {
+            let files = fields.take_while(|field| !field.is_empty()).map(str::to_owned).collect();
+            return Ok(Promotion::Conflict { main, files });
+        }
+        if !merge.status.success() || tree.is_empty() {
+            return Err(format!("Could not merge with {main}: {}", String::from_utf8_lossy(&merge.stderr).trim()));
+        }
+        let label: String = label.chars().take(80).collect();
+        git(&dir, &["commit-tree", &tree, "-p", &remote_main, "-p", &local, "-m", &format!("Add to {main}: {label}")])?.trim().to_string()
+    };
+    with_github(&dir, &["push", "-q", "origin", &format!("{target}:refs/heads/{main}")]).map_err(|e| format!("The push to {main} failed: {e}"))?;
+    let _ = git(&dir, &["update-ref", &remote_main, &target]);
+    Ok(Promotion::Complete { message: format!("Added to {main} on GitHub.") })
+}
+
+/// After a chat's work is backed up: put it in main too, unless the project asks first (a code-only project keeps a person
+/// in the loop, and a main with GitHub workflows may deploy), then bring the project folder's main up to date when
+/// it's checked out there with nothing uncommitted. Conflicts leave main as it was; the chat offers it by hand.
+pub(crate) fn auto_main(dir: &Path, tip: &str, label: &str) -> Result<String, String> {
+    if crate::agents::code_only_project(dir) { return Ok("asks first".into()) }
+    let main = main_branch(dir);
+    with_github(dir, &["fetch", "-q", "origin", &format!("refs/heads/{main}:refs/remotes/origin/{main}")])?;
+    let remote_main = format!("refs/remotes/origin/{main}");
+    if !git(dir, &["ls-tree", "--name-only", &remote_main, ".github/workflows/"]).unwrap_or_default().trim().is_empty() {
+        return Ok("asks first: main has GitHub workflows".into())
+    }
+    let outcome = match promote(dir, tip, label)? {
+        Promotion::Conflict { .. } => return Ok("conflict".into()),
+        Promotion::Complete { message } => message,
+    };
+    let _ = update_local_main(dir, &main);
+    Ok(outcome)
+}
+
+/// The project folder's own checkout of main follows GitHub's when it can do so without touching anyone's work.
+fn update_local_main(dir: &Path, main: &str) -> Result<(), String> {
+    let list = git(dir, &["worktree", "list", "--porcelain"])?;
+    let first = list.split("\n\n").next().unwrap_or("");
+    let folder = first.lines().find_map(|l| l.strip_prefix("worktree ")).ok_or("No project folder")?;
+    if !first.lines().any(|l| l == format!("branch refs/heads/{main}")) { return Err("Main isn't checked out".into()) }
+    let folder = Path::new(folder);
+    if !git(folder, &["status", "--porcelain", "--untracked-files=no"])?.trim().is_empty() { return Err("Uncommitted work".into()) }
+    git(folder, &["merge", "--ff-only", "-q", &format!("refs/remotes/origin/{main}")]).map(|_| ())
 }
 
 /// Adds the chat's work to the main branch on GitHub: a fast-forward when main hasn't moved, otherwise a merge
 /// commit made without touching the project folder. Conflicts stop it with nothing changed.
 #[tauri::command]
-pub async fn merge_draft(workspace: String, project: String, branch: String, allowed: Vec<String>, label: String) -> Result<String, String> {
+pub async fn merge_draft(workspace: String, project: String, branch: String, commit: String, label: String) -> Result<Promotion, String> {
     tauri::async_runtime::spawn_blocking(move || {
         check_branch(&branch)?;
         let dir = project_dir(&workspace, &project)?;
-        push(&dir, &branch, &allowed)?;
-        let main = main_branch(&dir);
-        with_github(&dir, &["fetch", "-q", "origin", &format!("refs/heads/{main}:refs/remotes/origin/{main}")]).map_err(|e| format!("Couldn't read GitHub's {main}: {e}"))?;
-        let remote_main = format!("refs/remotes/origin/{main}");
-        let local = format!("refs/heads/{branch}");
-        if ancestor(&dir, &local, &remote_main) { return Ok(format!("This work is already in {main}.")) }
-        let target = if ancestor(&dir, &remote_main, &local) {
-            git(&dir, &["rev-parse", &local])?.trim().to_string()
-        } else {
-            let tree = git(&dir, &["merge-tree", "--write-tree", &remote_main, &local])
-                .map_err(|_| format!("This work conflicts with newer changes in {main}. Ask the AI to merge {main} into the chat first."))?;
-            let tree = tree.lines().next().unwrap_or("").trim().to_string();
-            let label: String = label.chars().take(80).collect();
-            git(&dir, &["commit-tree", &tree, "-p", &remote_main, "-p", &local, "-m", &format!("Add to {main}: {label}")])?.trim().to_string()
-        };
-        with_github(&dir, &["push", "-q", "origin", &format!("{target}:refs/heads/{main}")]).map_err(|e| format!("The push to {main} failed: {e}"))?;
-        let _ = git(&dir, &["update-ref", &remote_main, &target]);
-        Ok(format!("Added to {main} on GitHub. Pull in your project folder to get it there too."))
+        if commit.len() < 7 || commit.len() > 64 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Choose a saved checkpoint.".into());
+        }
+        let draft_ref = format!("refs/heads/{branch}");
+        let local = git(&dir, &["rev-parse", "--verify", &format!("{commit}^{{commit}}")])?;
+        if !ancestor(&dir, &local, &draft_ref) {
+            return Err("That checkpoint does not belong to this chat.".into());
+        }
+        promote(&dir, &local, &label)
     }).await.map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod auto_main_tests {
+    use crate::agents::git;
+    use std::path::Path;
+
+    fn repo_with_origin(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let origin = root.join("origin.git");
+        let dir = root.join("project");
+        git(root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).unwrap();
+        git(root, &["clone", "-q", origin.to_str().unwrap(), dir.to_str().unwrap()]).unwrap();
+        git(&dir, &["config", "user.email", "t@example.com"]).unwrap();
+        git(&dir, &["config", "user.name", "T"]).unwrap();
+        std::fs::write(dir.join("planner.py"), "a\n").unwrap();
+        git(&dir, &["add", "-A"]).unwrap();
+        git(&dir, &["commit", "-qm", "base"]).unwrap();
+        git(&dir, &["push", "-q", "origin", "main"]).unwrap();
+        git(&dir, &["remote", "set-head", "origin", "main"]).unwrap();
+        (dir, origin)
+    }
+
+    #[test]
+    fn a_chats_work_goes_into_main_and_the_folder_follows() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, origin) = repo_with_origin(root.path());
+        let tree = root.path().join("draft");
+        git(&dir, &["worktree", "add", "-q", "-b", "draft/1", tree.to_str().unwrap()]).unwrap();
+        std::fs::write(tree.join("planner.py"), "b\n").unwrap();
+        git(&tree, &["commit", "-qam", "Say tomorrow"]).unwrap();
+        let tip = git(&tree, &["rev-parse", "HEAD"]).unwrap();
+        let outcome = super::auto_main(&tree, &tip, "Say tomorrow").unwrap();
+        assert!(outcome.contains("Added to main"), "{outcome}");
+        assert_eq!(git(&origin, &["rev-parse", "main"]).unwrap(), tip, "GitHub's main has the work");
+        assert_eq!(std::fs::read_to_string(dir.join("planner.py")).unwrap(), "b\n", "the project folder followed");
+    }
+
+    #[test]
+    fn a_main_with_workflows_asks_first() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, origin) = repo_with_origin(root.path());
+        std::fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+        std::fs::write(dir.join(".github/workflows/deploy.yml"), "on: push\n").unwrap();
+        git(&dir, &["add", "-A"]).unwrap();
+        git(&dir, &["commit", "-qm", "deploy"]).unwrap();
+        git(&dir, &["push", "-q", "origin", "main"]).unwrap();
+        let before = git(&origin, &["rev-parse", "main"]).unwrap();
+        git(&dir, &["checkout", "-q", "-b", "draft/1"]).unwrap();
+        std::fs::write(dir.join("planner.py"), "b\n").unwrap();
+        git(&dir, &["commit", "-qam", "change"]).unwrap();
+        let tip = git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        assert!(super::auto_main(&dir, &tip, "change").unwrap().starts_with("asks first"));
+        assert_eq!(git(&origin, &["rev-parse", "main"]).unwrap(), before, "main untouched");
+    }
 }

@@ -124,6 +124,12 @@ pub struct Project {
     pub path: String,
     #[serde(default)]
     pub repository: String,
+    #[serde(default)]
+    pub index_files: bool,
+    #[serde(default)]
+    pub share_chat_context: bool,
+    #[serde(default)]
+    pub local_replay: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -427,18 +433,7 @@ impl Store {
                 }),
             }
         }
-        result.sort_by_key(|w| {
-            (
-                !w.sample,
-                match w.id.as_str() {
-                    "trading-bot" => 0,
-                    "startup-ideas" => 1,
-                    "career-planning" => 2,
-                    _ => 3,
-                },
-                w.name.to_lowercase(),
-            )
-        });
+        result.sort_by_key(|workspace| (!workspace.sample, workspace.name.to_lowercase()));
         Ok(result)
     }
     fn read_graph(&self, workspace: &str, path: &Path) -> Result<Graph> {

@@ -45,8 +45,19 @@ fn search_path() -> Vec<PathBuf> {
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
     if let Some(home) = dirs::home_dir() {
-        for d in [".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".cargo/bin", ".volta/bin"] {
+        for d in [".local/bin", ".local/share/mise/shims", ".asdf/shims", ".claude/local", ".npm-global/bin",
+            ".bun/bin", ".cargo/bin", ".volta/bin", ".fnm/aliases/default/bin",
+            "Library/Application Support/fnm/aliases/default/bin"] {
             dirs.push(home.join(d));
+        }
+        for root in [home.join(".nvm/versions/node"), home.join("Library/Application Support/fnm/node-versions")] {
+            let mut versions = std::fs::read_dir(root).into_iter().flatten().flatten().collect::<Vec<_>>();
+            versions.sort_by_key(|entry| entry.file_name().to_string_lossy().trim_start_matches('v')
+                .split('.').filter_map(|part| part.parse::<u32>().ok()).collect::<Vec<_>>());
+            for version in versions.into_iter().rev() {
+                dirs.push(version.path().join("bin"));
+                dirs.push(version.path().join("installation/bin"));
+            }
         }
     }
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
@@ -217,6 +228,23 @@ fn visual_extension(path: &Path, html: bool) -> bool {
     }
 }
 
+/// An absolute Markdown link is only meaningful inside the originating draft.
+fn draft_relative_path<'a>(path: &'a Path, folder: &Path) -> Result<&'a Path, String> {
+    let relative = if path.is_absolute() {
+        path.strip_prefix(folder).map_err(|_| ()).or_else(|_| {
+            let canonical_root = folder.parent().ok_or(())?.canonicalize().map_err(|_| ())?;
+            let name = folder.file_name().ok_or(())?;
+            path.strip_prefix(canonical_root.join(name)).map_err(|_| ())
+        }).map_err(|_| "Images must be inside this draft.")?
+    } else {
+        path
+    };
+    if relative.as_os_str().is_empty() || relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return Err("Images must be inside this draft.".into());
+    }
+    Ok(relative)
+}
+
 /// Reads images generated inside a conversation's own draft worktree.
 #[tauri::command]
 pub fn draft_image(workspace: String, draft: String, path: String) -> Result<tauri::ipc::Response, String> {
@@ -230,8 +258,10 @@ pub fn draft_visual(workspace: &str, draft: &str, path: &str, html: bool) -> Res
     let draft = uuid::Uuid::parse_str(&draft).map_err(|_| "Invalid draft.")?;
     let root = worktrees_root(&workspace)?;
     let folder = root.join(format!("draft-{draft}"));
+    let relative = draft_relative_path(Path::new(path), &folder)?;
+    let relative_text = relative.to_str().ok_or("Invalid image path.")?;
     if !folder.exists() {
-        return committed_image(workspace, &format!("draft/{draft}"), path, html);
+        return committed_image(workspace, &format!("draft/{draft}"), relative_text, html);
     }
     let canonical = folder.canonicalize().map_err(|_| "The draft folder is unavailable.")?;
     if canonical.parent() != Some(root.canonicalize().map_err(|_| "The workspace folder is unavailable.")?.as_path())
@@ -239,11 +269,10 @@ pub fn draft_visual(workspace: &str, draft: &str, path: &str, html: bool) -> Res
     {
         return Err("Draft folder must be a local worktree.".into());
     }
-    let path = Path::new(&path);
-    if path.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
-        return Err("Images must be inside this draft.".into());
-    }
-    let image = folder.join(path).canonicalize().map_err(|_| "Image file is unavailable.")?;
+    let image = match folder.join(relative).canonicalize() {
+        Ok(image) => image,
+        Err(_) => return committed_image(workspace, &format!("draft/{draft}"), relative_text, html),
+    };
     if !image.starts_with(&canonical) {
         return Err("Images must be inside this draft.".into());
     }
@@ -449,7 +478,7 @@ const TOOLS: &[Tool] = &[
         get_agent: "Install the Codex CLI: npm install -g @openai/codex" },
     Tool { id: "cursor", name: "Cursor", runnable: true, binaries: &["cursor-agent"], apps: &["Cursor.app"], extensions: &[],
         get_agent: "The Cursor app is installed, but its command-line agent isn't. Install it in Terminal: curl https://cursor.com/install -fsS | bash" },
-    Tool { id: "gemini", name: "Gemini CLI", runnable: true, binaries: &["gemini"], apps: &[], extensions: &["google.geminicodeassist"], get_agent: "Install Gemini CLI and sign in by running gemini in Terminal." },
+    Tool { id: "gemini", name: "Gemini CLI", runnable: true, binaries: &["gemini"], apps: &["Gemini.app", "Google Gemini.app"], extensions: &["google.geminicodeassist"], get_agent: "Install Gemini CLI and sign in by running gemini in Terminal." },
     Tool { id: "copilot", name: "GitHub Copilot", runnable: false, binaries: &["copilot"], apps: &[], extensions: &["github.copilot"], get_agent: "" },
     Tool { id: "opencode", name: "opencode", runnable: false, binaries: &["opencode"], apps: &[], extensions: &[], get_agent: "" },
     Tool { id: "aider", name: "Aider", runnable: false, binaries: &["aider"], apps: &[], extensions: &[], get_agent: "" },
@@ -462,6 +491,8 @@ const TOOLS: &[Tool] = &[
     Tool { id: "continue", name: "Continue", runnable: false, binaries: &["cn"], apps: &[], extensions: &["continue.continue"], get_agent: "" },
     Tool { id: "windsurf", name: "Windsurf", runnable: false, binaries: &[], apps: &["Windsurf.app"], extensions: &[], get_agent: "" },
     Tool { id: "kiro", name: "Kiro", runnable: false, binaries: &["kiro-cli"], apps: &["Kiro.app"], extensions: &[], get_agent: "" },
+    Tool { id: "ollama", name: "Ollama", runnable: false, binaries: &["ollama"], apps: &["Ollama.app"], extensions: &[], get_agent: "" },
+    Tool { id: "lmstudio", name: "LM Studio", runnable: false, binaries: &["lms"], apps: &["LM Studio.app"], extensions: &[], get_agent: "" },
     Tool { id: "zed", name: "Zed", runnable: false, binaries: &[], apps: &["Zed.app"], extensions: &[], get_agent: "" },
 ];
 
@@ -482,7 +513,7 @@ pub struct FoundTool {
 pub fn scan() -> Vec<FoundTool> {
     let home = dirs::home_dir().unwrap_or_default();
     let app_dirs = [PathBuf::from("/Applications"), home.join("Applications")];
-    let ext_dirs = [home.join(".vscode/extensions"), home.join(".cursor/extensions"), home.join(".windsurf/extensions")];
+    let ext_dirs = [home.join(".vscode/extensions"), home.join(".vscode-insiders/extensions"), home.join(".cursor/extensions"), home.join(".windsurf/extensions")];
     let extensions: Vec<(PathBuf, String)> = ext_dirs.iter()
         .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
         .map(|e| (e.path(), e.file_name().to_string_lossy().to_lowercase()))
@@ -653,7 +684,8 @@ pub fn agent_run(
         }
     }
     runs.0.lock().unwrap().insert(run.clone(), child);
-    let (runs, tree_path, summary) = (runs.0.clone(), tree.clone(), commit_summary(&instruction));
+    let (runs, tree_path) = (runs.0.clone(), tree.clone());
+
     std::thread::spawn(move || {
         let _history_file = history_file;
         let started = Instant::now();
@@ -689,7 +721,7 @@ pub fn agent_run(
         // Codex's sandbox can't write to the repository's Git folder, so Bridge commits what the run left,
         // for conversations as well as experiments; otherwise a Codex conversation could never save its work.
         if code == Some(0) {
-            if let Err(e) = commit_leftovers(&tree_path, &format!("{agent} run: {summary}")) {
+            if let Err(e) = commit_leftovers(&tree_path, &format!("{agent} project update")) {
                 message = format!("{message} {e}");
             }
         }
@@ -858,56 +890,90 @@ pub(crate) fn fetch_from_github(dir: &Path) -> Result<(), String> {
 pub(crate) fn looks_private(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    name.starts_with(".env") || matches!(ext, "csv" | "tsv" | "parquet" | "feather" | "arrow" | "db" | "sqlite" | "sqlite3" | "pkl" | "pickle" | "h5" | "hdf5" | "npz" | "npy" | "xlsx" | "xls" | "pem" | "key" | "p12")
-        || path.split('/').any(|part| matches!(part, "data" | "outputs" | "output" | "logs" | ".recovery"))
+    name.starts_with(".env") || name.contains("credential") || name.contains("secret")
+        || name.contains("oauth") || name.contains("token") || name.ends_with(".log")
+        || matches!(ext, "csv" | "tsv" | "parquet" | "feather" | "arrow" | "db" | "sqlite" | "sqlite3" | "pkl" | "pickle" | "h5" | "hdf5" | "npz" | "npy" | "xlsx" | "xls" | "pem" | "key" | "p12" | "pfx")
+        || path.split('/').any(|part| matches!(part.to_ascii_lowercase().as_str(), "data" | "outputs" | "output" | "logs" | ".recovery" | "credentials" | "secrets" | "backups"))
 }
 
-pub(crate) fn protected_github_project(remote: &str) -> bool {
-    let remote = remote.trim().trim_end_matches('/').to_ascii_lowercase();
-    let remote = remote.trim_end_matches(".git");
-    remote.ends_with("github.com/jviani5/oi-levels")
-        || remote.ends_with("github.com:jviani5/oi-levels")
+/// Checks every outbound commit, including files added and deleted before the tip.
+/// Secrets: never pushed to any repository.
+pub(crate) fn looks_secret(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    name.starts_with(".env") || name.contains("credential") || name.contains("secret") || name.contains("oauth") || name.contains("token")
+        || matches!(ext, "pem" | "key" | "p12" | "pfx")
+        || path.split('/').any(|part| matches!(part.to_ascii_lowercase().as_str(), "credentials" | "secrets"))
 }
 
-/// Pushes a run's branch to the project's GitHub remote. Ok(false) when the project has no GitHub remote.
-/// Refuses when anything new looks like data or is over 5 MB, so private files never leave the Mac.
-pub(crate) fn backup(tree: &Path, branch: &str) -> Result<bool, String> {
-    if !has_github_remote(tree) { return Ok(false) }
-    let origin = git(tree, &["config", "--get", "remote.origin.url"])?;
-    if protected_github_project(&origin) {
-        return Err("OI Levels is local-only in Bridge. Automatic GitHub publishing is disabled.".into());
-    }
-    let new_files = git(tree, &["log", "--name-only", "--format=", "HEAD", "--not", "--remotes=origin"])?;
+/// Whether the project's GitHub repository is private, asked once per repository through the GitHub CLI.
+/// Unknown (no CLI, offline) counts as public, so data stays off GitHub when in doubt.
+fn repo_is_private(tree: &Path) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> = std::sync::Mutex::new(None);
+    let Some((name, _)) = crate::project::github_remote(tree) else { return false };
+    if let Some(known) = SEEN.lock().ok().and_then(|seen| seen.as_ref().and_then(|map| map.get(&name).copied())) { return known }
+    let gh = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].into_iter().find(|p| Path::new(p).exists());
+    let private = gh.and_then(|gh| Command::new(gh).args(["api", &format!("repos/{name}"), "--jq", ".private"]).output().ok())
+        .filter(|out| out.status.success()).is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "true");
+    if let Ok(mut seen) = SEEN.lock() { seen.get_or_insert_with(Default::default).insert(name, private); }
+    private
+}
+
+/// Whether data files (CSV and the like) may be committed and pushed: only in a private repository that isn't code-only.
+pub(crate) fn data_allowed(tree: &Path) -> bool { !code_only_project(tree) && repo_is_private(tree) }
+
+/// A project marked code-only (`git config bridge.codeOnly true` in its folder): only code goes to GitHub, never
+/// its data or outputs; Bridge asks before putting its chats' work into main, and keeps conversations from
+/// outside Bridge out of its memory files. The setting lives in the repository, so every Bridge copy of it agrees.
+pub(crate) fn code_only_project(tree: &Path) -> bool {
+    git(tree, &["config", "--bool", "--get", "bridge.codeOnly"]).is_ok_and(|v| v.trim() == "true")
+}
+
+/// What may go to GitHub. Every change is backed up automatically, so this is the one gate:
+/// secrets never; data files (CSV and the like) only to a private repository that isn't code-only; nothing over 5 MB.
+pub(crate) fn check_github_upload(tree: &Path, revision: &str) -> Result<(), String> {
+    let paths = git(tree, &["log", "-m", "-z", "--name-only", "--format=", revision, "--not", "--remotes=origin"])?;
     let mut seen = std::collections::BTreeSet::new();
-    for file in new_files.lines().filter(|l| !l.is_empty()) {
-        if !seen.insert(file.to_string()) { continue }
-        if looks_private(file) { return Err(format!("{file} looks like data, so nothing was pushed.")) }
-        if let Ok(size) = git(tree, &["cat-file", "-s", &format!("HEAD:{file}")]) {
-            if size.trim().parse::<u64>().unwrap_or(0) > 5 * 1024 * 1024 { return Err(format!("{file} is over 5 MB, so nothing was pushed.")) }
+    let mut data_ok: Option<bool> = None;
+    for file in paths.split('\0').filter(|file| !file.is_empty() && seen.insert(*file)) {
+        if looks_secret(file) {
+            return Err(format!("{file} looks like a secret, so this change stays on this Mac."));
+        }
+        if looks_private(file) && !*data_ok.get_or_insert_with(|| !code_only_project(tree) && repo_is_private(tree)) {
+            return Err(format!("{file} looks like data and this repository isn't a private one that can hold data, so this change stays on this Mac."));
+        }
+        if let Ok(size) = git(tree, &["cat-file", "-s", &format!("{revision}:{file}")]) {
+            if size.parse::<u64>().unwrap_or(0) > 5 * 1024 * 1024 {
+                return Err(format!("{file} is over 5 MB, so this change stays on this Mac."));
+            }
         }
     }
-    let mut args = github_credentials();
-    args.extend(["push".into(), "-q".into(), "origin".into(), format!("HEAD:refs/heads/{branch}")]);
-    git(tree, &args.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|e| format!("the push failed: {e}"))?;
-    // Keep the local view of GitHub current, so the next check only looks at newer commits.
-    let _ = git(tree, &["update-ref", &format!("refs/remotes/origin/{branch}"), "HEAD"]);
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
-#[test]
-fn oi_levels_backups_are_blocked_before_contacting_github() {
-    for remote in [
-        "https://github.com/jviani5/oi-levels.git",
-        "git@github.com:Jviani5/OI-Levels.git",
-        "ssh://git@github.com/jviani5/oi-levels",
-    ] {
-        let repo = tempfile::tempdir().unwrap();
-        git(repo.path(), &["init", "-q"]).unwrap();
-        git(repo.path(), &["remote", "add", "origin", remote]).unwrap();
-        assert!(backup(repo.path(), "draft/test").unwrap_err().contains("local-only"));
+mod upload_rule_tests {
+    #[test]
+    fn secrets_never_go_up_and_data_waits_for_a_private_repo() {
+        assert!(super::looks_secret(".env") && super::looks_secret("config/api_token.json") && super::looks_secret("keys/server.pem"));
+        assert!(!super::looks_secret("exams.csv") && super::looks_private("exams.csv"), "a CSV is data, not a secret");
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        super::git(repo, &["init", "-q"]).unwrap();
+        super::git(repo, &["remote", "add", "origin", "https://github.com/example/levels.git"]).unwrap();
+        assert!(!super::code_only_project(repo));
+        super::git(repo, &["config", "bridge.codeOnly", "true"]).unwrap();
+        assert!(super::code_only_project(repo), "a code-only project keeps data off GitHub");
+        super::git(repo, &["remote", "set-url", "origin", "/tmp/not-github"]).unwrap();
+        assert!(!super::repo_is_private(repo), "not on GitHub: unknown counts as public");
     }
-    assert!(!protected_github_project("https://github.com/jviani5/other.git"));
+}
+
+/// Pushes a checked draft to the project's GitHub remote.
+pub(crate) fn backup(tree: &Path, branch: &str) -> Result<bool, String> {
+    if !has_github_remote(tree) { return Ok(false) }
+    crate::checkpoints::backup(tree, branch).map_err(|error| format!("Backup pending: {error}"))?;
+    Ok(true)
 }
 
 /// Removes a finished run's working copy once everything in it is committed. Ignored files, such as
@@ -965,6 +1031,21 @@ pub fn agent_stop(runs: State<Runs>, run: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn absolute_chart_link_survives_draft_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("draft-example");
+        let chart = folder.join(".bridge/visuals/chart.png");
+        let relative = super::draft_relative_path(&chart, &folder).unwrap();
+        assert_eq!(relative, std::path::Path::new(".bridge/visuals/chart.png"));
+        assert!(!folder.exists());
+        let canonical = dir.path().canonicalize().unwrap().join("draft-example/.bridge/visuals/chart.png");
+        assert_eq!(super::draft_relative_path(&canonical, &folder).unwrap(), relative);
+        let sibling = dir.path().join("draft-other/chart.png");
+        assert!(super::draft_relative_path(&sibling, &folder).is_err());
+        assert!(super::draft_relative_path(std::path::Path::new("../chart.png"), &folder).is_err());
+    }
+
     #[test]
     fn research_brief_names_the_workspace_metrics() {
         let plain = brief("Build it", "w", "n", "b", "thoughtweb", None, &[]);
@@ -1140,7 +1221,7 @@ mod real_run {
         let _ = errs.join();
         println!("== exit {status}");
         assert!(status.success());
-        commit_leftovers(&tree, &format!("{agent} run: {}", instruction.chars().take(60).collect::<String>())).unwrap();
+        commit_leftovers(&tree, &format!("{agent} project update")).unwrap();
         let head = git(&tree, &["rev-parse", "HEAD"]).ok();
         assert!(head.is_some() && head != started_at, "the agent committed nothing");
         let sha = git(&tree, &["rev-parse", "--short", "HEAD"]).unwrap();
@@ -1149,20 +1230,9 @@ mod real_run {
     }
 }
 
-/// A short commit message for a run: a conversation's latest message, else the instruction's first line.
-fn commit_summary(instruction: &str) -> String {
-    let latest = instruction.rsplit_once("Latest user message:\n").map_or(instruction, |(_, m)| m);
-    latest.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(60).collect()
-}
-
 #[cfg(test)]
-mod commit_summary_tests {
+mod upload_tests {
     use super::*;
-    #[test]
-    fn uses_latest_message() {
-        assert_eq!(super::commit_summary("Context\n\nLatest user message:\nAdd rest days\nmore"), "Add rest days");
-        assert_eq!(super::commit_summary("Build it\nnow"), "Build it");
-    }
 
     #[test]
     fn keeps_data_and_secrets_off_github() {
