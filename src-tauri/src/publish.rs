@@ -105,6 +105,25 @@ pub(crate) fn auto_main(dir: &Path, tip: &str, label: &str) -> Result<String, St
     Ok(outcome)
 }
 
+/// A project that isn't on GitHub: a chat's work goes straight into the local main when it builds on it, so the
+/// project folder shows every change. Code-only projects ask first; a main that moved on is left for the chat to offer.
+pub(crate) fn local_main(dir: &Path, tip: &str) -> Result<(), String> {
+    if crate::agents::code_only_project(dir) { return Ok(()) }
+    let main = main_branch(dir);
+    let main_ref = format!("refs/heads/{main}");
+    if !ancestor(dir, &main_ref, tip) { return Err("Main has moved on".into()) }
+    let list = git(dir, &["worktree", "list", "--porcelain"])?;
+    let checked_out = list.split("\n\n").find(|entry| entry.lines().any(|l| l == format!("branch {main_ref}")));
+    match checked_out.and_then(|entry| entry.lines().find_map(|l| l.strip_prefix("worktree "))) {
+        Some(folder) => {
+            let folder = Path::new(folder);
+            if !git(folder, &["status", "--porcelain", "--untracked-files=no"])?.trim().is_empty() { return Err("Uncommitted work".into()) }
+            git(folder, &["merge", "--ff-only", "-q", tip]).map(|_| ())
+        }
+        None => git(dir, &["update-ref", &main_ref, tip]).map(|_| ()),
+    }
+}
+
 /// The project folder's own checkout of main follows GitHub's when it can do so without touching anyone's work.
 fn update_local_main(dir: &Path, main: &str) -> Result<(), String> {
     let list = git(dir, &["worktree", "list", "--porcelain"])?;
@@ -186,5 +205,31 @@ mod auto_main_tests {
         let tip = git(&dir, &["rev-parse", "HEAD"]).unwrap();
         assert!(super::auto_main(&dir, &tip, "change").unwrap().starts_with("asks first"));
         assert_eq!(git(&origin, &["rev-parse", "main"]).unwrap(), before, "main untouched");
+    }
+    #[test]
+    fn without_github_the_folders_main_still_gets_the_work() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("project");
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        git(&dir, &["config", "user.email", "t@example.com"]).unwrap();
+        git(&dir, &["config", "user.name", "T"]).unwrap();
+        std::fs::write(dir.join("styles.css"), "a\n").unwrap();
+        git(&dir, &["add", "-A"]).unwrap();
+        git(&dir, &["commit", "-qm", "base"]).unwrap();
+        let tree = root.path().join("draft");
+        git(&dir, &["worktree", "add", "-q", "-b", "draft/1", tree.to_str().unwrap()]).unwrap();
+        std::fs::write(tree.join("styles.css"), "b\n").unwrap();
+        git(&tree, &["commit", "-qam", "Use Georgia for the headings"]).unwrap();
+        let tip = git(&tree, &["rev-parse", "HEAD"]).unwrap();
+        super::local_main(&tree, tip.trim()).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("styles.css")).unwrap(), "b\n", "the project folder shows the change");
+        // Work in the folder isn't touched: an uncommitted edit stops it.
+        std::fs::write(tree.join("styles.css"), "c\n").unwrap();
+        git(&tree, &["commit", "-qam", "next"]).unwrap();
+        std::fs::write(dir.join("styles.css"), "mine\n").unwrap();
+        let tip = git(&tree, &["rev-parse", "HEAD"]).unwrap();
+        assert!(super::local_main(&tree, tip.trim()).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("styles.css")).unwrap(), "mine\n");
     }
 }

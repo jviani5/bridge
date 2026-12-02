@@ -62,7 +62,10 @@ export function rankSearch(items: SearchItem[], query: string, meanings?: number
     if (keyword < 0.75 && meaning < 0.55) return []
     return [{ ...item, score: keyword + meaning * 0.5, snippet: snippetFor(item.text, terms) }]
   })
-  return scored.sort((a, b) => b.score - a.score).slice(0, 12).sort((a, b) => dateOf(b.at) - dateOf(a.at))
+  // Most relevant first: a word every record shares ("site") shouldn't put the newest work above the answer.
+  const ranked = scored.sort((a, b) => b.score - a.score || dateOf(b.at) - dateOf(a.at))
+  const top = ranked[0]?.score ?? 0
+  return ranked.filter(match => !meanings || match.score >= top * 0.7).slice(0, 12)
 }
 
 /** Whether a message reads as a question about the project rather than a request for the AI. */
@@ -208,6 +211,8 @@ async function vectorsFor(items: SearchItem[]) {
 }
 
 export type Related = SearchItem & { score: number }
+/** Quoted text is what to write, not what a message is about: "change the intro to “I build small tools”" isn't about size. */
+export const unquoted = (text: string) => text.replace(/"[^"]*"|“[^”]*”/g, ' ').replace(/\s+/g, ' ').trim() || text
 const generic = new Set(['make', 'change', 'update', 'again', 'test', 'tests', 'backtest', 'check', 'build', 'version', 'project', 'please', 'should', 'could', 'would', 'into', 'more', 'less', 'before', 'after', 'then', 'them', 'there', 'their', 'just', 'like', 'also', 'some', 'only', 'quick', 'question', 'questions', 'code', 'changes', 'sentence', 'report', 'show', 'give', 'want', 'need', 'tell', 'explain'])
 export const topicWords = (text: string) => words(text).filter(w => w.length >= 4 && !generic.has(w)).map(w => w.length >= 6 ? w.slice(0, 5) : w)
 /**
@@ -217,13 +222,14 @@ export const topicWords = (text: string) => words(text).filter(w => w.length >= 
  */
 export async function relatedWork(items: SearchItem[], text: string, limit = 3): Promise<Related[]> {
   if (localModelReady() !== true || !items.length || text.trim().length < 12) return []
-  const [question] = await embedNow([`search_query: ${text.trim().slice(0, 1000)}`]) ?? []
+  const topic = unquoted(text)
+  const [question] = await embedNow([`search_query: ${topic.slice(0, 1000)}`]) ?? []
   const vectors = question && await vectorsFor(items)
   if (!question || !vectors) return []
   const scores = vectors.map(vector => similarity(question, vector))
   const mean = scores.reduce((a, b) => a + b, 0) / scores.length
   const spread = Math.sqrt(scores.reduce((a, b) => a + (b - mean) ** 2, 0) / scores.length) || 1
-  const topics = topicWords(text).flatMap(w => [w, ...(synonyms[w] ?? [])])
+  const topics = topicWords(topic).flatMap(w => [w, ...(synonyms[w] ?? [])])
   return items.flatMap((item, i) => {
     const title = topicWords(item.title)
     const hits = topics.filter(t => title.some(w => w.startsWith(t) || t.startsWith(w))).length

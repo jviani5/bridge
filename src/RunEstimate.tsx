@@ -77,14 +77,14 @@ export function stepLabel(line?: string) {
   if (!line) return undefined
   const text = line.replace(/^→\s*/, '')
   const file = (s: string) => s.split('/').pop()
-  const m = /^(\w+)\s*(.*)$/.exec(text)
+  const m = /^(\w+)\s*([\s\S]*)$/.exec(text)
   if (!m) return text
   const [, tool, rest] = m
   if (/^(Read|View)$/.test(tool)) return `Reading ${file(rest) ?? 'files'}`
   if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(tool)) return `Editing ${file(rest) ?? 'files'}`
   if (/^(Grep|Glob|LS|Search)$/.test(tool)) return 'Looking through the code'
   // Just the command and a plain first argument ("Running git status"), never long paths or flags.
-  if (tool === 'Bash') { const [command, next] = rest.trim().split(/\s+/); return `Running ${command ?? 'a command'}${next && /^[a-z][\w.-]*$/i.test(next) ? ` ${next}` : ''}` }
+  if (tool === 'Bash') { const [command, next] = rest.trim().split('\n')[0].split(/\s+/); return `Running ${command ?? 'a command'}${next && /^[a-z][\w.-]*$/i.test(next) ? ` ${next}` : ''}` }
   if (tool === 'edited') return `Editing ${rest.split(', ').map(file).join(', ')}`
   if (/^(TodoWrite|Task)$/.test(tool)) return 'Planning'
   if (/^Web/.test(tool)) return 'Looking something up'
@@ -100,7 +100,7 @@ export function doneLabel(line: string) {
     .replace(/(["'])([^"']*\/[^"']*)\1/g, (_q, _mark, path: string) => base(path))  // "/Applications/Google Chrome.app/…/Google Chrome" → Google Chrome
     .replace(/(?<=^|[\s=:])(?:\$\w+|~)?(?:\/[^\s"';&|]+)+/g, path => base(path))     // /long/path/chart.py → chart.py
     .replace(/\s+/g, ' ').trim().slice(0, 90)
-  const m = /^(\w+)\s*(.*)$/.exec(text)
+  const m = /^(\w+)\s*([\s\S]*)$/.exec(text)
   if (!m) return { verb: 'Did', detail: text }
   const [, tool, rest] = m
   if (/^(Read|View)$/.test(tool)) return { verb: 'Read', detail: base(rest) }
@@ -108,7 +108,7 @@ export function doneLabel(line: string) {
   if (tool === 'Write') return { verb: 'Wrote', detail: base(rest) }
   if (tool === 'edited') return { verb: 'Edited', detail: rest.split(', ').map(base).join(', ') }
   if (/^(Grep|Glob|LS|Search)$/.test(tool)) return { verb: 'Searched for', detail: rest ? `“${rest.slice(0, 40)}”` : 'files' }
-  if (tool === 'Bash') return { verb: 'Ran', detail: tidy(rest) }
+  if (tool === 'Bash') return { verb: 'Ran', detail: tidy(rest.split('\n')[0]) + (rest.includes('\n') ? ' …' : '') }
   if (/^(TodoWrite|Task)$/.test(tool)) return { verb: 'Planned', detail: 'the next steps' }
   if (/^Web/.test(tool)) return { verb: 'Looked up', detail: rest.slice(0, 60) || 'something online' }
   return { verb: 'Ran', detail: tidy(text) }

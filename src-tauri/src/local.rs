@@ -104,6 +104,32 @@ pub async fn local_same_group(label: String, prompts: Vec<String>, message: Stri
     tauri::async_runtime::spawn_blocking(move || same_group(&label, &prompts, &message)).await.map_err(|e| e.to_string())?
 }
 
+/// Which component a prompt is about, when meaning alone is a close call: "Use Georgia for the headings" is Design,
+/// though no word says so. Answers only with a listed name, or none for prompts that span parts or fit none.
+fn pick_component(prompt: &str, components: &[(String, String)]) -> Result<Option<String>, String> {
+    let names: Vec<&str> = components.iter().map(|(name, _)| name.as_str()).collect();
+    let mut options: Vec<Value> = names.iter().map(|n| json!(n)).collect();
+    options.push(json!("none"));
+    let list = components.iter().map(|(name, about)| format!("- {name}: {about}")).collect::<Vec<_>>().join("\n");
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "properties": { "component": { "type": "string", "enum": options } }, "required": ["component"] },
+        "options": { "temperature": 0, "num_predict": 30 },
+        "messages": [
+            { "role": "system", "content": "A project is split into components. Pick the one component a request to a coding AI is about, using what each component covers. Fonts, colors and layout are how something looks; wording is what it says. Answer none when the request clearly spans several components or fits none. Reply as JSON {\"component\": \"<name or none>\"}." },
+            { "role": "user", "content": format!("Components:\n{list}\n\nRequest: {}", prompt.chars().take(800).collect::<String>()) },
+        ],
+    }), 30)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    let picked = serde_json::from_str::<Value>(content).ok().and_then(|v| v["component"].as_str().map(str::to_string)).ok_or("The local model didn't answer")?;
+    Ok(names.contains(&picked.as_str()).then_some(picked))
+}
+
+#[tauri::command]
+pub async fn local_pick_component(prompt: String, components: Vec<(String, String)>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || pick_component(&prompt, &components)).await.map_err(|e| e.to_string())?
+}
+
 /// Whether an exchange belongs in the project's long-term history: changes and research stay, chores and lookups go.
 fn affects_project(prompt: &str, reply: &str, changed_code: bool) -> Result<bool, String> {
     let tail: String = reply.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
@@ -459,6 +485,13 @@ fn installed() -> Option<Vec<String>> {
 }
 fn has(names: &[String], model: &str) -> bool { names.iter().any(|n| n == model || n.strip_suffix(":latest") == Some(model)) }
 const APP: &str = "/Applications/Ollama.app";
+
+/// Quits the Ollama app when Bridge closes, so its server and loaded models don't keep running in the background.
+/// An Ollama run some other way (a Homebrew `ollama serve`) isn't the app, and is left alone.
+pub fn quit_ollama() {
+    // A quit signal to the app stops its server and models too, without macOS asking to let Bridge control Ollama.
+    let _ = Command::new("/usr/bin/pkill").args(["-TERM", "-x", "Ollama"]).status();
+}
 
 #[derive(serde::Serialize)]
 pub struct LocalStatus { installed: bool, running: bool, models: Vec<String>, chat: String, embed: String, chat_ready: bool, embed_ready: bool }

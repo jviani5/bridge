@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { ChevronRight, RefreshCw, Search, X } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { embedNow, similarity } from './localModel'
-import { plain, type SearchItem } from './Search'
+import { plain, unquoted, type SearchItem } from './Search'
 
 /**
  * A project's map, made by the local AI from everything the project remembers and saved as text in
@@ -334,10 +334,19 @@ export async function matchPromptComponent(map: ProjectMap | undefined, prompt: 
   const text = normalize(prompt)
   const named = map.components.filter(part => part.name.trim().length >= 3 && text.includes(normalize(part.name)))
   if (named.length) return named.length === 1 ? named[0] : undefined
+  // What the prompt is about comes first. Earlier work it resembles only settles a close call: a loose "tried
+  // before" match (an image change that also touched index.html) used to file a font change under Performance.
   const related = map.components.filter(part => relatedIds.some(id => (map.moves[id] ?? (part.items.includes(id) ? part.id : '')) === part.id))
-  if (related.length === 1) return related[0]
-  if (related.length > 1) return undefined
-  const vectors = await embedNow([`search_query: ${prompt}`, ...map.components.map(part => `search_document: ${part.name}. ${part.summary}`)])
-  if (!vectors) return undefined
-  return closestComponent(map.components, map.components.map((_, index) => similarity(vectors[0], vectors[index + 1])))
+  const vectors = await embedNow([`search_query: ${unquoted(prompt)}`, ...map.components.map(part => `search_document: ${part.name}. ${part.summary}`)])
+  if (!vectors) return related.length === 1 ? related[0] : undefined
+  const scores = map.components.map((_, index) => similarity(vectors[0], vectors[index + 1]))
+  const clear = closestComponent(map.components, scores)
+  if (clear) return clear
+  // Close call: the local model reads what each component covers ("Georgia" is a font, so Design).
+  const picked = await invoke<string | null>('local_pick_component', { prompt: unquoted(prompt), components: map.components.map(part => [part.name, part.summary]) }).catch(() => undefined)
+  if (picked) return map.components.find(part => part.name === picked)
+  if (picked === null) return undefined
+  const best = Math.max(...scores)
+  // No local model answer: the related component wins only if it's among the closest by meaning.
+  return related.length === 1 && scores[map.components.indexOf(related[0])] >= best - 0.03 ? related[0] : undefined
 }

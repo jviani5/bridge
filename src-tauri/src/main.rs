@@ -168,6 +168,7 @@ fn main() {
             local::local_embed,
             local::local_summary,
             local::local_same_group,
+            local::local_pick_component,
             local::local_affects_project,
             local::local_version_name,
             local::local_status,
@@ -220,6 +221,8 @@ fn main() {
             project::project_default_parent,
             project::project_create_folder,
         ])
-        .run(tauri::generate_context!())
-        .expect("Could not start Bridge");
+        .build(tauri::generate_context!())
+        .expect("Could not start Bridge")
+        // Ollama only serves Bridge's local AI: it closes with Bridge instead of staying in the background.
+        .run(|_, event| if let tauri::RunEvent::Exit = event { local::quit_ollama() });
 }

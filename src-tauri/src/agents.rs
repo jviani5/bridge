@@ -37,7 +37,7 @@ struct Exit {
     message: String,
 }
 
-const AGENTS: [(&str, &str, &str); 4] = [("claude", "Claude Code", "claude"), ("codex", "Codex", "codex"), ("cursor", "Cursor", "cursor-agent"), ("gemini", "Gemini CLI", "gemini")];
+const AGENTS: [(&str, &str, &str); 5] = [("claude", "Claude Code", "claude"), ("codex", "Codex", "codex"), ("cursor", "Cursor", "cursor-agent"), ("gemini", "Gemini CLI", "gemini"), ("copilot", "GitHub Copilot", "copilot")];
 
 /// GUI apps on macOS do not inherit the login shell PATH, so search common install folders too.
 fn search_path() -> Vec<PathBuf> {
@@ -261,6 +261,12 @@ pub fn draft_visual(workspace: &str, draft: &str, path: &str, html: bool) -> Res
     let relative = draft_relative_path(Path::new(path), &folder)?;
     let relative_text = relative.to_str().ok_or("Invalid image path.")?;
     if !folder.exists() {
+        // The run's folder is gone: its kept visuals first, then what Git has.
+        if let Some(kept) = kept_visuals(&folder).map(|k| k.join(&relative)).filter(|k| k.is_file() && visual_extension(k, html)) {
+            if kept.canonicalize().is_ok_and(|k| k.starts_with(root.join(".visuals").canonicalize().unwrap_or_default())) {
+                return std::fs::read(&kept).map_err(|_| "Could not open the image.".to_string());
+            }
+        }
         return committed_image(workspace, &format!("draft/{draft}"), relative_text, html);
     }
     let canonical = folder.canonicalize().map_err(|_| "The draft folder is unavailable.")?;
@@ -399,7 +405,7 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
     let mut c = Command::new(binary);
     // Claude takes an alias (opus, sonnet…) or a full model id from its catalog; anything else is ignored.
     let model_name = |m: &&str| !m.is_empty() && m.len() <= 64 && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) && !m.starts_with('-');
-    if matches!(agent, "claude" | "gemini") {
+    if matches!(agent, "claude" | "gemini" | "copilot") {
         if let Some(m) = model.filter(model_name) { c.args(["--model", m]); }
     }
     match agent {
@@ -413,7 +419,9 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
                 "Bash(git rev-parse:*)", "Bash(git log:*)", "Bash(git ls-files:*)", "Bash(git show:*)",
                 // Decisions combine parts of other proposals, which means bringing in their files.
                 "Bash(git checkout:*)", "Bash(git restore:*)", "Bash(git merge:*)", "Bash(git cherry-pick:*)",
-                "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(wc:*)", "Bash(mkdir:*)",
+                "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(mkdir:*)",
+                // Read-only lookups: refusing them only interrupts the work.
+                "Bash(grep:*)", "Bash(rg:*)", "Bash(du:*)", "Bash(sort:*)", "Bash(uniq:*)", "Bash(diff:*)", "Bash(file:*)",
                 "Bash(python3:*)", "Bash(python:*)", "Bash(pytest:*)", "Bash(node:*)", "Bash(npm test:*)", "Bash(npm run:*)",
                 "Bash(npm install:*)", "Bash(npx:*)", "Bash(cargo build:*)", "Bash(cargo test:*)", "Bash(cargo run:*)",
                 "Bash(go build:*)", "Bash(go test:*)", "Bash(go run:*)", "Bash(swift build:*)", "Bash(swift test:*)", "Bash(make:*)",
@@ -431,6 +439,23 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
             c.args(["-p", "--output-format", "stream-json"]);
             if approval.grant.as_deref() == Some("full") { c.arg("--force"); }
             c.arg(prompt);
+        }
+        "copilot" => {
+            // Text output: Copilot's JSON events aren't documented, and its plain answer reads as the reply.
+            c.args(["-p", prompt, "-s", "--no-ask-user", "--no-auto-update"]);
+            c.args(["--allow-tool", "read", "--allow-tool", "write"]);
+            for program in ["git", "ls", "cat", "head", "tail", "wc", "mkdir", "grep", "rg", "du", "sort", "uniq", "diff", "file",
+                "python3", "python", "pytest", "node", "npm test", "npm run", "npm install", "npx", "cargo", "go", "swift", "make", "thoughtweb"] {
+                c.args(["--allow-tool", &format!("shell({program}:*)")]);
+            }
+            c.args(["--deny-tool", "shell(git push)"]);
+            // Commands you approved after an earlier run was refused them.
+            for rule in approved_rules(&approval.allow) {
+                if let Some(inner) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) { c.args(["--allow-tool", &format!("shell({inner})")]); }
+            }
+            match approval.grant.as_deref() { Some("full") => { c.arg("--allow-all"); } Some("network") => { c.arg("--allow-all-urls"); } _ => {} }
+            if let Some(data) = data { c.arg("--add-dir").arg(data); }
+            c.arg("--add-dir").arg(git_dir);
         }
         "gemini" => {
             let mode = if approval.grant.as_deref() == Some("full") { "yolo" } else { "auto_edit" };
@@ -455,7 +480,8 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
     // environment and point cloud tools at an empty config. The agents' own sign-in is kept.
     for (key, _) in std::env::vars() {
         let upper = key.to_uppercase();
-        let own = ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "CURSOR_"].iter().any(|p| upper.starts_with(p)) || (agent == "gemini" && upper == "GEMINI_API_KEY");
+        let own = ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "CURSOR_"].iter().any(|p| upper.starts_with(p)) || (agent == "gemini" && upper == "GEMINI_API_KEY")
+            || (agent == "copilot" && (upper.starts_with("COPILOT_") || upper == "GH_TOKEN" || upper == "GITHUB_TOKEN"));
         let secret = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "CREDENTIAL", "WEBULL", "SCHWAB", "IBKR", "BROKER"].iter().any(|w| upper.contains(w))
             || upper.starts_with("AWS_") || upper.starts_with("GOOGLE_") || upper.starts_with("GCLOUD") || upper.starts_with("CLOUDSDK_");
         if secret && !own {
@@ -498,7 +524,8 @@ const TOOLS: &[Tool] = &[
     Tool { id: "cursor", name: "Cursor", runnable: true, binaries: &["cursor-agent"], apps: &["Cursor.app"], extensions: &[],
         get_agent: "The Cursor app is installed, but its command-line agent isn't. Install it in Terminal: curl https://cursor.com/install -fsS | bash" },
     Tool { id: "gemini", name: "Gemini CLI", runnable: true, binaries: &["gemini"], apps: &["Gemini.app", "Google Gemini.app"], extensions: &["google.geminicodeassist"], get_agent: "Install Gemini CLI and sign in by running gemini in Terminal." },
-    Tool { id: "copilot", name: "GitHub Copilot", runnable: false, binaries: &["copilot"], apps: &[], extensions: &["github.copilot"], get_agent: "" },
+    Tool { id: "copilot", name: "GitHub Copilot", runnable: true, binaries: &["copilot"], apps: &[], extensions: &["github.copilot", "github.copilot-chat"],
+        get_agent: "Copilot in VS Code is installed, but its command-line agent isn't. Install it in Terminal: npm install -g @github/copilot, then run copilot once to sign in." },
     Tool { id: "opencode", name: "opencode", runnable: false, binaries: &["opencode"], apps: &[], extensions: &[], get_agent: "" },
     Tool { id: "aider", name: "Aider", runnable: false, binaries: &["aider"], apps: &[], extensions: &[], get_agent: "" },
     Tool { id: "goose", name: "Goose", runnable: false, binaries: &["goose"], apps: &["Goose.app"], extensions: &[], get_agent: "" },
@@ -640,6 +667,8 @@ pub fn agent_run(
     if instruction.is_empty() || instruction.len() > 20_000 {
         return Err("Enter an instruction of at most 20,000 characters.".into());
     }
+    // The commit says what was asked, so the project's history reads as the work itself.
+    let subject = commit_subject(instruction, &agent);
     let data = thoughtweb::root().map_err(|e| e.to_string())?;
     let graph = Store::open(data.clone()).and_then(|s| s.load(&workspace)).map_err(|e| e.to_string())?;
     if !draft && !graph.nodes.iter().any(|n| n.id == node) {
@@ -743,9 +772,11 @@ pub fn agent_run(
         // Codex's sandbox can't write to the repository's Git folder, so Bridge commits what the run left,
         // for conversations as well as experiments; otherwise a Codex conversation could never save its work.
         if code == Some(0) {
-            if let Err(e) = commit_leftovers(&tree_path, &format!("{agent} project update")) {
+            if let Err(e) = commit_leftovers(&tree_path, &subject) {
                 message = format!("{message} {e}");
             }
+            // One message, one saved version: commits the AI made along the way are folded into one named after the request.
+            if draft { if let Some(start) = &started_at { let _ = fold_run(&tree_path, start.trim(), &subject); } }
         }
         let head = git(&tree_path, &["rev-parse", "HEAD"]).ok();
         let changed = head.is_some() && head != started_at;
@@ -770,7 +801,8 @@ pub fn agent_run(
                     Ok(()) => message = format!("{message} Saved to GitHub; the local working copy was removed."),
                     Err(e) => message = format!("{message} Saved to GitHub. The working copy was kept: {e}"),
                 },
-                Ok(false) => {}
+                // Not on GitHub: the work still goes into the project folder's main, so the folder shows it.
+                Ok(false) => if let Some(sha) = git(&tree_path, &["rev-parse", "HEAD"]).ok().filter(|_| draft) { let _ = crate::publish::local_main(&tree_path, sha.trim()); },
                 Err(e) => message = format!("{message} Not sent to GitHub: {e}"),
             }
         }
@@ -804,7 +836,8 @@ pub fn revert_tree(project: &Path, root: &Path, branch: &str, base: Option<&str>
     let head = git(&tree, &["rev-parse", "HEAD"])?;
     match backup(&tree, branch) {
         Ok(true) => if release(&tree).is_ok() { note.push_str(" Saved to GitHub.") },
-        Ok(false) => {}
+        // Not on GitHub: the project folder's main gets it, like a chat's work.
+        Ok(false) => { let _ = crate::publish::local_main(&tree, head.trim()); }
         Err(e) => note.push_str(&format!(" Not sent to GitHub: {e}")),
     }
     Ok((head, note.trim().to_string()))
@@ -846,7 +879,8 @@ pub fn restore_files_tree(project: &Path, root: &Path, branch: &str, base: Optio
     let head = git(&tree, &["rev-parse", "HEAD"])?;
     match backup(&tree, branch) {
         Ok(true) => if release(&tree).is_ok() { note.push_str(" Saved to GitHub.") },
-        Ok(false) => {}
+        // Not on GitHub: the project folder's main gets it, like a chat's work.
+        Ok(false) => { let _ = crate::publish::local_main(&tree, head.trim()); }
         Err(e) => note.push_str(&format!(" Not sent to GitHub: {e}")),
     }
     Ok((head, note.trim().to_string()))
@@ -864,7 +898,7 @@ pub async fn restore_files(workspace: String, project: String, branch: String, b
         let folder = store.workspace_folder(&workspace).map_err(|e| e.to_string())?;
         let project_dir = thoughtweb::paths::local_path(&folder, linked);
         let label: String = label.chars().take(80).collect();
-        let (commit, note) = restore_files_tree(&project_dir, &worktrees_root(&workspace)?, &branch, base.as_deref(), &from, &files, &format!("Bring back from: {label}"))?;
+        let (commit, note) = restore_files_tree(&project_dir, &worktrees_root(&workspace)?, &branch, base.as_deref(), &from, &files, &format!("Bring back {label}"))?;
         Ok(Reverted { commit, note })
     }).await.map_err(|e| e.to_string())?
 }
@@ -991,7 +1025,37 @@ mod approval_tests {
         assert!(args("codex", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "danger-full-access"));
         assert!(args("gemini", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "yolo"));
         assert!(args("cursor", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "--force"));
+        let copilot = args("copilot", &Approval { allow: vec!["sips:*".into()], grant: None });
+        assert!(copilot.iter().any(|a| a == "shell(sips:*)") && copilot.iter().any(|a| a == "shell(git push)") && !copilot.iter().any(|a| a == "--allow-all"));
+        assert!(args("copilot", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "--allow-all"));
         assert!(!args("codex", &Approval::default()).iter().any(|a| a == "danger-full-access"), "nothing loosened unless approved");
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::git;
+    #[test]
+    fn a_runs_commits_become_one_version_named_after_the_request() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path();
+        git(tree, &["init", "-q", "-b", "main"]).unwrap();
+        git(tree, &["config", "user.email", "t@example.com"]).unwrap();
+        git(tree, &["config", "user.name", "T"]).unwrap();
+        std::fs::write(tree.join("a.css"), "a\n").unwrap();
+        git(tree, &["add", "-A"]).unwrap();
+        git(tree, &["commit", "-qm", "base"]).unwrap();
+        let start = git(tree, &["rev-parse", "HEAD"]).unwrap();
+        for (file, text) in [("a.css", "b\n"), ("b.html", "c\n")] {
+            std::fs::write(tree.join(file), text).unwrap();
+            git(tree, &["add", "-A"]).unwrap();
+            git(tree, &["commit", "-qm", "Project: Personal Website"]).unwrap();
+        }
+        let subject = super::commit_subject("Project: Personal Website\nLatest user message:\nUse Georgia for the headings\nand more", "claude");
+        super::fold_run(tree, start.trim(), &subject).unwrap();
+        assert_eq!(git(tree, &["rev-list", "--count", &format!("{}..HEAD", start.trim())]).unwrap().trim(), "1");
+        assert_eq!(git(tree, &["log", "-1", "--format=%s"]).unwrap().trim(), "Use Georgia for the headings");
+        assert_eq!(std::fs::read_to_string(tree.join("b.html")).unwrap(), "c\n");
     }
 }
 
@@ -1027,6 +1091,28 @@ pub fn codex_network_allowed() -> bool {
     false
 }
 
+/// Folds a run's commits into one with the request as its message. Skipped when the run merged other work in.
+fn fold_run(tree: &Path, start: &str, subject: &str) -> Result<(), String> {
+    let count: u32 = git(tree, &["rev-list", "--count", &format!("{start}..HEAD")])?.trim().parse().unwrap_or(0);
+    if count < 1 || !git(tree, &["rev-list", "--merges", &format!("{start}..HEAD")])?.trim().is_empty() { return Ok(()) }
+    if count == 1 && git(tree, &["log", "-1", "--format=%s"])?.trim() == subject { return Ok(()) }
+    git(tree, &["reset", "--soft", start])?;
+    git(tree, &["commit", "-q", "--no-verify", "-m", subject])
+        .or_else(|_| git(tree, &["-c", "user.name=ThoughtWeb", "-c", "user.email=thoughtweb@localhost", "commit", "-q", "--no-verify", "-m", subject]))
+        .map(|_| ())
+}
+
+/// "Use Georgia for the headings\n…" → "Use Georgia for the headings": the request's first line, at most 72 characters.
+pub(crate) fn commit_subject(instruction: &str, agent: &str) -> String {
+    // A chat's instruction starts with the project's memory; the request itself follows "Latest user message:".
+    let request = instruction.split_once("Latest user message:\n").map(|(_, rest)| rest).unwrap_or(instruction);
+    let line = request.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() { return format!("{agent} project update") }
+    if line.chars().count() <= 72 { return line }
+    format!("{}…", line.chars().take(71).collect::<String>().trim_end())
+}
+
 /// Pushes a checked draft to the project's GitHub remote.
 pub(crate) fn backup(tree: &Path, branch: &str) -> Result<bool, String> {
     if !has_github_remote(tree) { return Ok(false) }
@@ -1034,10 +1120,28 @@ pub(crate) fn backup(tree: &Path, branch: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Where a removed working copy's visuals are kept: `<worktrees>/.visuals/<folder name>/`.
+fn kept_visuals(tree: &Path) -> Option<PathBuf> {
+    Some(tree.parent()?.join(".visuals").join(tree.file_name()?))
+}
+fn keep_visuals(tree: &Path) {
+    let (source, Some(target)) = (tree.join(".bridge/visuals"), kept_visuals(tree)) else { return };
+    let Ok(entries) = std::fs::read_dir(&source) else { return };
+    let target = target.join(".bridge/visuals");
+    if std::fs::create_dir_all(&target).is_err() { return }
+    for entry in entries.flatten().take(200) {
+        let path = entry.path();
+        let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 20 * 1024 * 1024);
+        if small && visual_extension(&path, true) { let _ = std::fs::copy(&path, target.join(entry.file_name())); }
+    }
+}
+
 /// Removes a finished run's working copy once everything in it is committed. Ignored files, such as
 /// linked data, don't count: links are removed, never what they point to.
 pub(crate) fn release(tree: &Path) -> Result<(), String> {
     if !git(tree, &["status", "--porcelain"])?.is_empty() { return Err("it has uncommitted changes.".into()) }
+    // Charts and page previews are left out of Git on purpose; keep a copy so they still open after this folder goes.
+    keep_visuals(tree);
     let common = git(tree, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     let top = Path::new(&common).parent().ok_or("No repository")?;
     git(top, &["worktree", "remove", "--force", &tree.to_string_lossy()]).map(|_| ())
@@ -1362,7 +1466,14 @@ mod upload_tests {
         std::fs::write(tree.join("exams.csv"), "Biology\nComputer Science").unwrap();
         std::fs::write(tree.join("helper.py"), "new").unwrap();
         commit_leftovers(&tree, "later work").unwrap();
+        // A page preview the AI left out of Git (ignored) survives the folder's removal.
+        std::fs::write(tree.join(".git/info/exclude").parent().map(|_| tree.join(".gitignore")).unwrap(), ".bridge/visuals/\n").ok();
+        commit_leftovers(&tree, "ignore visuals").unwrap();
+        std::fs::create_dir_all(tree.join(".bridge/visuals")).unwrap();
+        std::fs::write(tree.join(".bridge/visuals/home.html"), "<h1>Home</h1>").unwrap();
         super::release(&tree).unwrap();
+        assert!(!tree.exists());
+        assert_eq!(std::fs::read_to_string(super::kept_visuals(&tree).unwrap().join(".bridge/visuals/home.html")).unwrap(), "<h1>Home</h1>");
         let (head, _) = super::restore_files_tree(&project, &trees, "draft/f", None, &first, &["planner.py".into(), "helper.py".into()], "Bring back: cap").unwrap();
         assert_eq!(git(&project, &["show", &format!("{head}:planner.py")]).unwrap(), "cap = 2", "the named file comes back");
         assert!(git(&project, &["show", &format!("{head}:helper.py")]).is_err(), "a named file that didn't exist then is removed");

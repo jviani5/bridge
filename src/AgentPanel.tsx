@@ -16,7 +16,7 @@ export interface CompletionNotice {
   title: string
   agent: string
 }
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini' }
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini', copilot: 'Copilot' }
 const noticeKey = 'thoughtweb.agent-completions.v1'
 let notices: CompletionNotice[] = []
 try { notices = JSON.parse(localStorage.getItem(noticeKey) ?? 'null') ?? [] } catch { /* Start with an empty inbox. */ }
@@ -79,7 +79,7 @@ export const listAgents = () => invoke<AgentInfo[]>('agent_list')
 export const scanTools = () => invoke<{ id: string; name: string; state: 'ready' | 'needs-agent' | 'detected'; found: string[]; hint: string }[]>('agent_scan')
 /** Which agent a proposal belongs to, judged by its title. */
 export function agentFor(node: KnowledgeNode) {
-  return /codex/i.test(node.title) ? 'codex' : /cursor/i.test(node.title) ? 'cursor' : /gemini/i.test(node.title) ? 'gemini' : /claude/i.test(node.title) ? 'claude' : null
+  return /codex/i.test(node.title) ? 'codex' : /cursor/i.test(node.title) ? 'cursor' : /gemini/i.test(node.title) ? 'gemini' : /copilot/i.test(node.title) ? 'copilot' : /claude/i.test(node.title) ? 'claude' : null
 }
 
 /** Claude Code model alias implied by a label such as "Morgan · Claude Opus 5.5". */
@@ -192,7 +192,13 @@ const routine = new Set(['for', 'while', 'do', 'done', 'if', 'then', 'else', 'fi
  */
 export function programsIn(command: string): string[] {
   const found: string[] = []
-  for (const part of command.split(/;|&&|\|\||\||\n|\$\(|`/)) {
+  // Separators inside quotes are text, not pipes: grep -E "\.(jpg|webp)" is one command.
+  const masked = command.replace(/"[^"]*"|'[^']*'/g, quoted => quoted[0] + '_'.repeat(quoted.length - 2) + quoted[0])
+  const parts: string[] = []
+  let start = 0
+  for (const match of masked.matchAll(/;|&&|\|\||\||\n|\$\(|`/g)) { parts.push(command.slice(start, match.index)); start = match.index! + match[0].length }
+  parts.push(command.slice(start))
+  for (const part of parts) {
     const words = part.trim().replace(/^(?:\w+=\S+\s+)+/, '')
     const program = (/^"([^"]+)"|^'([^']+)'|^(\S+)/.exec(words) ?? []).slice(1).find(Boolean)
     if (!program || routine.has(program) || routine.has(program.split('/').pop() ?? '') || /^[-$({]/.test(program)) continue
@@ -262,7 +268,10 @@ export function replyUpdate(line: string, readableLine: string): ReplyUpdate | u
     if (item?.type === 'agent_message' && typeof item.id === 'string' && readableLine) {
       return { kind: 'snapshot', text: readableLine, id: item.id }
     }
-  } catch { /* Plain text replies are already readable. */ }
+  } catch {
+    // Plain text (Copilot's answer): one reply, line by line, keeping its line breaks and lists.
+    return /^[→!✓]/.test(readableLine) ? undefined : { kind: 'delta', text: `${line}\n`, id: 'text:reply' }
+  }
   return readableLine && !/^[→!✓]/.test(readableLine) ? { kind: 'snapshot', text: readableLine } : undefined
 }
 
@@ -312,8 +321,10 @@ export function readable(line: string, stream: string): string {
 }
 function summarize(input: any) {
   if (!input) return ''
-  const value = input.command ?? input.file_path ?? input.pattern ?? input.path ?? ''
-  return String(value).slice(0, 140)
+  const value = String(input.command ?? input.file_path ?? input.pattern ?? input.path ?? '')
+  // A command reads from its start; a path from its end (a worktree path alone can pass 140 characters).
+  if (input.command !== undefined || value.length <= 140) return value.slice(0, 140)
+  return `…${value.slice(-139)}`
 }
 
 export function defaultBranch(node: KnowledgeNode) {

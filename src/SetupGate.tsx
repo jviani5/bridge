@@ -4,7 +4,7 @@ import { Check, ExternalLink, Github } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { LocalSetup } from './LocalSetup'
 
-type Local = { running: boolean; chat_ready: boolean; embed_ready: boolean }
+type Local = { installed: boolean; running: boolean; chat_ready: boolean; embed_ready: boolean }
 type Account = { cli: boolean; user: string | null }
 
 /**
@@ -29,9 +29,18 @@ export function SetupGate() {
   }, [])
   const localReady = Boolean(local?.running && local.chat_ready && local.embed_ready)
   const githubReady = Boolean(account?.user)
-  const checked = local !== undefined && account !== undefined
-  // Decided once per launch: open only if something was missing when Bridge started.
-  useEffect(() => { if (checked && !shown && !later && (!localReady || !githubReady)) setShown(true) }, [checked])
+  // Installed but not running yet means Bridge is still starting Ollama itself: wait for it rather than ask.
+  const starting = Boolean(local?.installed && !local.running)
+  const [waited, setWaited] = useState(false)
+  useEffect(() => { const timer = window.setTimeout(() => setWaited(true), 20_000); return () => window.clearTimeout(timer) }, [])
+  const checked = local !== undefined && account !== undefined && (!starting || waited)
+  // Decided once per launch: open only if you have something to do (install, download, sign in).
+  const [decided, setDecided] = useState(false)
+  useEffect(() => {
+    if (!checked || decided) return
+    setDecided(true)
+    if (!later && (!localReady || !githubReady)) setShown(true)
+  }, [checked, waited])
   if (!shown || later) return null
   const done = localReady && githubReady
   return <div className="outside-shade setup-gate-shade" role="presentation">

@@ -27,7 +27,7 @@ export function SetupCheck() {
     </p>}
     {!ready.tools.length && <p>
       <span>Bridge works with the AI coding tool you already use. Install Claude Code, Codex or Gemini CLI and sign in once.</span>
-      <button type="button" className="button subtle" onClick={() => void openUrl('https://github.com/jviani5/bridge#install-in-under-two-minutes')}>How</button>
+      <button type="button" className="button subtle" onClick={() => void openUrl('https://github.com/jviani5/bridge#install')}>How</button>
     </p>}
   </section>
 }

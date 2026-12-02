@@ -415,6 +415,17 @@ function App() {
     if (tagged && components.some(part => part.id === tagged)) return tagged
     return (projectMap ? filedComponent(projectMap, record) || undefined : undefined) ?? (graph ? inferredChats[graph.id]?.[record] : undefined) ?? null
   }
+  // The message you just sent, once the local AI files it into a component, takes the view with it (once per message).
+  const followed = useRef(new Set<string>())
+  const latestPart = [...historyEntries].reverse().find(entry => entry.kind === 'chapter' && entry.view.thread.id === thread?.id)
+  const latestPartComponent = latestPart ? chapterPart(latestPart) : null
+  useEffect(() => {
+    if (!latestPart || latestPart.kind !== 'chapter' || searching || overviewVisible || thread?.from) return
+    const recent = Date.now() - new Date(latestPart.view.chapter.at ?? 0).getTime() < 10 * 60_000
+    if (!recent || latestPartComponent === (component ?? null) || followed.current.has(latestPart.id) || !latestPartComponent) return
+    followed.current.add(latestPart.id)
+    setComponent(latestPartComponent)
+  }, [latestPart?.id, latestPartComponent])
   const shownEntries = historyEntries.flatMap((entry): HistoryEntry[] => {
     if (thread?.from) return entry.kind === 'chapter' && entry.view.thread.id === thread.id ? [entry] : []
     if (entry.kind === 'version') return !component ? [entry] : []
@@ -948,7 +959,7 @@ function App() {
   }
   const labelOf = (entry: HistoryEntry) => entry.kind === 'version' ? entry.node.title : entry.view.label
   /** Puts the code back to an earlier group's as a new step in the chat, so nothing after it is lost. */
-  async function revertTo(entry: HistoryEntry, files?: string[]) {
+  async function revertTo(entry: HistoryEntry, files?: string[], undoes?: { entry: HistoryEntry; title: string }) {
     const g = snapshot.current
     const sha = commitOf(entry)
     if (!g || !sha) return
@@ -977,14 +988,16 @@ function App() {
     const toastId = toast.loading(some ? `Bringing back ${files!.length === 1 ? files![0] : `${files!.length} files`} from “${label}”…` : `Reverting to “${label}”…`)
     try {
       const result = some
-        ? await invoke<{ commit: string; note: string }>('restore_files', { workspace: g.id, project: t.project, branch: `draft/${t.id}`, base: t.base ?? null, from: sha, files, label })
+        ? await invoke<{ commit: string; note: string }>('restore_files', { workspace: g.id, project: t.project, branch: `draft/${t.id}`, base: t.base ?? null, from: sha, files, label: `${files!.join(', ')} ${undoes ? `from before “${undoes.title}”` : `from “${label}”`}` })
         : await invoke<{ commit: string; note: string }>('revert_to', { workspace: g.id, project: t.project, branch: `draft/${t.id}`, base: t.base ?? null, to: sha, label })
       const at = new Date().toISOString()
       // The step goes in the component the restored work belongs to (or the one open now), not in General.
-      const part = chapterPart(entry) ?? component ?? undefined
+      // "Before X" belongs with X: undoing the intro change is Pages work, though it returns to the font change's code.
+      const part = (undoes ? chapterPart(undoes.entry) : null) ?? chapterPart(entry) ?? component ?? undefined
+      const from = undoes ? `from before “${undoes.title}”` : `from “${label}”`
       const chapter = { id: id(), at, ...(part ? { component: part } : {}) }
       const turn = some
-        ? { prompt: `Bring back ${files!.join(', ')} from “${label}”`, reply: `Brought back ${files!.map(f => `\`${f}\``).join(', ')} as they were after “${label}” (${sha.slice(0, 7)}). Everything else stays as it is now, and the history above is kept.${result.note ? ` ${result.note}` : ''}`,
+        ? { prompt: `Bring back ${files!.join(', ')} ${from}`, reply: `Brought back ${files!.map(f => `\`${f}\``).join(', ')} as they were ${undoes ? `before “${undoes.title}”` : `after “${label}”`} (${sha.slice(0, 7)}). Everything else stays as it is now, and the history above is kept.${result.note ? ` ${result.note}` : ''}`,
           speaker: 'Bridge', commit: result.commit === lastCommit ? undefined : result.commit, at, chapter: chapter.id }
         : { prompt: `Revert to “${label}”`, reply: `Restored the code to how it was after “${label}” (${sha.slice(0, 7)}). Everything after it stays in the history above.${result.note ? ` ${result.note}` : ''}`,
         speaker: 'Bridge', commit: result.commit === lastCommit ? undefined : result.commit, at, chapter: chapter.id }
@@ -1502,7 +1515,7 @@ function App() {
   }, [])
 
   // "Bring back …": earlier work with saved code, ranked against what was asked; shown as a card to confirm.
-  const [bringBack, setBringBack] = useState<{ query: string; options: { entry: HistoryEntry; title: string; at?: string; about: string; files?: string[] }[]; pick: number; searching: boolean } | null>(null)
+  const [bringBack, setBringBack] = useState<{ query: string; options: { entry: HistoryEntry; title: string; at?: string; about: string; files?: string[]; undoes?: { entry: HistoryEntry; title: string } }[]; pick: number; searching: boolean } | null>(null)
   async function findBringBack(query: string) {
     setBringBack({ query, options: [], pick: 0, searching: true })
     const asksBefore = /\b(?:before|prior to)\b/i.test(query)
@@ -1539,11 +1552,11 @@ function App() {
       const files = path && range ? await invoke<{ status: string; path: string }[]>('project_changes', { path, from: range.from, to: range.to }).catch(() => []) : []
       return { ...option, files: [...new Set(files.map(f => f.path).filter(f => !f.startsWith('.bridge/')))] }
     }
-    const withFiles = await Promise.all(scored.map(changedBy))
+    const withFiles: { entry: HistoryEntry; title: string; at?: string; about: string; files?: string[]; undoes?: { entry: HistoryEntry; title: string } }[] = await Promise.all(scored.map(changedBy))
     // The version before X brings back what X changed, as it was then; nothing else it touched.
     if (earlier && anchor && withFiles[0]) {
       const undone = (await changedBy(anchor)).files ?? []
-      if (undone.length) withFiles[0] = { ...withFiles[0], files: undone, title: `Before “${anchor.title}”`, about: `As it was after “${withFiles[0].title}”. ${withFiles[0].about}` }
+      if (undone.length) withFiles[0] = { ...withFiles[0], files: undone, title: `Before “${anchor.title}”`, about: `As it was after “${withFiles[0].title}”. ${withFiles[0].about}`, undoes: { entry: anchor.entry, title: anchor.title } }
     }
     setBringBack({ query, options: withFiles, pick: 0, searching: false })
   }
@@ -1680,7 +1693,7 @@ function App() {
       <div className="brand" data-tauri-drag-region><button type="button" className="brand-home" aria-label="Show the start screen" title="Start screen" onClick={() => setStart({})} /><div className="brand-mark"><img src={bridgeIcon} alt="" /></div><strong>Bridge</strong></div>
       <div className="sidebar-content">
         {graph && !browsing ? <>
-          <button type="button" className="project-head" title="Back to all projects" onClick={() => setBrowsing(true)}><ChevronLeft size={16} /><strong>{graph.name}</strong></button>
+          <button type="button" className="project-head" onClick={() => setBrowsing(true)}><ChevronLeft size={15} /><span>All projects</span></button>
           <nav className="component-nav" aria-label="Project navigation">
             <button type="button" aria-pressed={!searching && overviewVisible} onClick={() => { setAsked(''); setOverviewVisible(true); setComponent(null); setSidebar(false) }}><BookOpen size={15} /><span>Overview</span></button>
             {components.length > 0 && <div className="component-label">Components</div>}
@@ -1694,7 +1707,7 @@ function App() {
             {(generalParts > 0 || (!searching && !overviewVisible && component === null) || componentNotices(null).length > 0) && <button type="button" className={`component-link general${componentNotices(null).length ? ' unread' : ''}`}
               aria-pressed={!searching && !overviewVisible && component === null} aria-label={componentNotices(null).length ? 'General, new reply' : undefined}
               title="Parts of the chat that don't belong to one component" onClick={() => openComponentChat(null)}>
-              <i aria-hidden="true" /><span>General</span><small>{projectLoading ? '' : generalParts}</small></button>}
+              <i aria-hidden="true" /><span>General</span><small>{projectLoading || !generalParts ? '' : generalParts}</small></button>}
           </nav>
         </> : <>
           <button type="button" className="new-project" onClick={() => setStart({ step: 'new' })}><Plus size={16} /> New project</button>
@@ -1781,7 +1794,7 @@ function App() {
                       current={visiblePrompt ? <><RunProgress graph={graph} node={threadNode(visiblePrompt)} storageKey={threadReplyKey(visiblePrompt)} />{retentionNote(visiblePrompt)}</> : undefined}
                       branchedFrom={branchedFrom} history={historyAction} pastTurns={pastTurns}
                       bringBack={bringBack && <BringBackCard state={bringBack} choose={pick => setBringBack({ ...bringBack, pick })} cancel={() => setBringBack(null)}
-                        confirm={whole => { const option = bringBack.options[bringBack.pick]; setBringBack(null); if (option) void revertTo(option.entry, whole ? undefined : option.files) }} />}
+                        confirm={whole => { const option = bringBack.options[bringBack.pick]; setBringBack(null); if (option) void revertTo(option.entry, whole ? undefined : option.files, option.undoes) }} />}
                       eras={!component && eras.length ? { list: eras, placement: placement.key === placementKey ? placement.map : {}, isOpen: eraIsOpen,
                         toggle: era => setEras({ [era.id]: !eraIsOpen(era) }), rules: historyDoc?.doc.current_strategy?.rules } : undefined} />
                     {!thread?.chapters.length && !thread?.from && <p className="chat-start-hint">Ask a question or describe a change below. It continues from <b>{startingPoint}</b>.</p>}

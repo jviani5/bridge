@@ -1,7 +1,7 @@
 import { ShieldCheck } from 'lucide-react'
 import { isRisky, programName, programRule, programsIn, type PendingApproval } from './AgentPanel'
 
-const names: Record<string, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', cursor: 'Cursor' }
+const names: Record<string, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini', cursor: 'Cursor', copilot: 'Copilot' }
 
 /** What approving means for each AI: Claude gets the exact commands; the others get a looser run, once. */
 export function approvalFor(waiting: PendingApproval, how: 'once' | 'always' | 'network' | 'full'): { allow?: string[]; grant?: 'network' | 'full' } {

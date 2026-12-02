@@ -15,7 +15,7 @@ function VisualActions({ draft, path, html, label }: { draft: string; path: stri
   const { saveVisual, openVisual, suggestVersion } = useContext(DraftContext)
   const file = { draft, path, html, name: path.split('/').at(-1) || 'Visual' }
   return <span className="visual-actions">
-    {html && openVisual && <button type="button" className="button subtle" onClick={() => openVisual(file)}>Open {label || 'visual'}</button>}
+    {html && openVisual && <button type="button" className="button subtle" title={label} onClick={() => openVisual(file)}>Open full size</button>}
     {saveVisual && <button type="button" className="button subtle" title="Keep this chart with the project's findings" onClick={() => saveVisual(file, suggestVersion?.(file)?.id)}>Save as a finding</button>}
   </span>
 }

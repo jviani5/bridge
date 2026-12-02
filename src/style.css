@@ -1583,7 +1583,7 @@ button.decision-card:hover, .decision-card-open:hover { border-color: rgba(255, 
 .project-search-results mark { background: rgba(255, 214, 120, .22); color: inherit; border-radius: 3px; padding: 0 1px; }
 .project-search-results .small { font-size: 11.5px; }
 
-.project-head { display: flex; align-items: center; gap: 6px; width: 100%; height: 34px; padding: 0 6px; margin-bottom: 8px; border-radius: 7px; color: var(--text); text-align: left; }
+.project-head { display: flex; align-items: center; gap: 9px; width: 100%; height: 30px; padding: 0 9px; margin-bottom: 4px; border-radius: 7px; color: var(--text); text-align: left; }
 .project-head svg { flex: none; color: var(--faint); transition: transform .12s, color .12s; }
 .project-head strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 15px; font-weight: 650; }
 .project-head:hover { background: var(--hover); }
@@ -2126,7 +2126,7 @@ button.github-badge.off { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { .run-mark-cable, .run-mark-water, .run-mark-car, .run-mark.done { animation: none; } .run-mark-cable { stroke-dashoffset: 0; } .run-mark-car.b { display: none; } .run-mark-car.a { transform: translateX(11px); } .run-line.done { animation: none; } }
 
 /* A page the AI saved as HTML, shown live in the chat. */
-.chat-page { display: block; width: 100%; max-width: 760px; height: 420px; border: 1px solid var(--line, rgba(255,255,255,.12)); border-radius: 10px; background: #fff; }
+.chat-page { display: block; width: 100%; max-width: 760px; height: min(640px, 70vh); border: 1px solid var(--line, rgba(255,255,255,.12)); border-radius: 10px; background: #fff; }
 
 /* What the last reply needed your OK for. */
 .approval-bar { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 8px; padding: 10px 12px; border: 1px solid rgba(217, 167, 122, .35); border-radius: 10px; background: rgba(217, 167, 122, .06); font-size: 13px; }
@@ -2138,3 +2138,12 @@ button.github-badge.off { cursor: pointer; }
 .approval-actions { flex: none; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; max-width: 300px; }
 .approval-text code.risky { color: #fdba74; background: rgba(253, 186, 116, .1); }
 .github-checking { display: flex; align-items: center; gap: 8px; }
+
+/* "All projects": one row, lined up with Overview below it (the project's name is in the title bar). */
+.project-head span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; color: var(--text-2); }
+.project-head:hover span { color: var(--text); }
+
+/* A long step (a multi-line script, a long path) never widens the chat: it's cut with an ellipsis. */
+.run-progress, .run-line { min-width: 0; max-width: 100%; overflow: hidden; }
+.run-line-row { display: flex; width: fit-content; max-width: 100%; }
+.run-line-detail { overflow-wrap: anywhere; }

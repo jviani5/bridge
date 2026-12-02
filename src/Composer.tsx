@@ -28,24 +28,30 @@ export function targetsFor(agents: AgentInfo[], models?: AiModels): Target[] {
     ...(has('codex') ? codex : []),
     ...(has('gemini') ? [{ key: 'gemini', label: 'Auto', agent: 'gemini' }] : []),
     ...(has('cursor') ? [{ key: 'cursor', label: 'Cursor', agent: 'cursor' }] : []),
+    ...(has('copilot') ? [{ key: 'copilot', label: 'Auto', agent: 'copilot' }] : []),
   ]
 }
 const short = (label: string) => label.replace(/^(?:Claude |GPT-)/, '')
-const families: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini' }
+const families: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini', copilot: 'Copilot' }
 
 /** Who answers: one button showing the current model, opening a menu grouped by AI. */
 function ModelMenu({ options, target, choose }: { options: Target[]; target?: Target; choose: (target: Target) => void }) {
   const [open, setOpen] = useState(false)
   const [older, setOlder] = useState<string[]>([])
+  const wrap = useRef<HTMLSpanElement>(null)
   useEffect(() => {
     if (!open) return
     const close = (event: globalThis.KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false) } }
+    // A press anywhere outside the menu closes it (and still does what it was pressed for).
+    const away = (event: PointerEvent) => { if (!wrap.current?.contains(event.target as Node)) setOpen(false) }
     window.addEventListener('keydown', close, true)
-    return () => window.removeEventListener('keydown', close, true)
+    window.addEventListener('pointerdown', away, true)
+    window.addEventListener('blur', () => setOpen(false), { once: true })
+    return () => { window.removeEventListener('keydown', close, true); window.removeEventListener('pointerdown', away, true) }
   }, [open])
   if (!options.length) return <span className="model-button missing">No AI found on this Mac</span>
   const groups = [...new Set(options.map(o => o.agent))].map(agent => ({ agent, items: options.filter(o => o.agent === agent) }))
-  return <span className="model-menu-wrap">
+  return <span className="model-menu-wrap" ref={wrap}>
     <button type="button" className={`model-button ${target?.agent ?? ''}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}
       title="Choose who answers your next message">
       <i aria-hidden="true" /><span className="model-family">{families[target?.agent ?? ''] ?? ''}</span>{target ? short(target.label) : 'Choose'}<ChevronDown size={13} />
@@ -162,7 +168,7 @@ export const Composer = forwardRef<HTMLTextAreaElement, Props>(function Composer
       <header><History size={13} aria-hidden="true" /><span>Tried before · {searchWhen(top.at)}{top.status ? ` · ${searchStatusWords[top.status] ?? top.status}` : ''}</span>
         <button type="button" className="icon-button" aria-label="Dismiss suggestions for this message" title="Dismiss suggestions for this message" onClick={() => { setSuggestionsDismissed(true); setRelated({ text: '', items: [] }) }}><X size={12} /></button></header>
       <button type="button" className="tried-title" onClick={() => openRelated?.(top.ref)}>{top.title}</button>
-      <p>{plain(top.text).slice(0, 170)}{plain(top.text).length > 170 ? '…' : ''}</p>
+      {(() => { const line = plain(top.text.split('\n').find(l => plain(l)) ?? ''); return <p>{line.slice(0, 170)}{line.length > 170 ? '…' : ''}</p> })()}
       <small>{shown.length > 1 ? `This and ${shown.length - 1} more like it are` : 'This is'} attached to your prompt, so the AI starts from it.</small>
     </aside>}
     <textarea ref={input} rows={1} value={text} autoCorrect="off" autoCapitalize="off" autoComplete="off" spellCheck={false}
