@@ -21,6 +21,8 @@ export type ProjectMap = {
   moves: Record<string, string>
   /** Records filed by meaning since the last full rewrite; the overview is rewritten after enough of them. */
   filedSinceRewrite?: number
+  /** Code changed since the overview was written; it's rewritten the next time it's opened. */
+  staleCode?: boolean
   /** What's still open, and what was answered (by a record the local AI found, or ticked off by you). */
   questions?: OpenQuestion[]
   /** "Try asking" questions about work already done, each answerable from the project's memory. */

@@ -640,6 +640,59 @@ pub fn agent_list() -> Vec<AgentInfo> {
         .collect()
 }
 
+/// Where images pasted into the message box wait until a run hands them to the AI.
+fn pasted_dir(data: &Path) -> PathBuf { data.join("pasted") }
+
+/// Saves an image pasted into the message box and returns its file name (in the pasted folder).
+#[tauri::command]
+pub async fn save_pasted_image(bytes: Vec<u8>, extension: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let extension = extension.to_lowercase();
+        if !["png", "jpg", "jpeg", "gif", "webp"].contains(&extension.as_str()) { return Err("Paste a PNG, JPEG, GIF or WebP image.".to_string()) }
+        if bytes.is_empty() || bytes.len() > 20_000_000 { return Err("Images can be up to 20 MB.".to_string()) }
+        let dir = pasted_dir(&thoughtweb::root().map_err(|e| e.to_string())?);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        use sha2::{Digest, Sha256};
+        let path = dir.join(format!("{}.{extension}", &format!("{:x}", Sha256::digest(&bytes))[..16]));
+        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        Ok(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// A pasted image's bytes, for its thumbnail in the chat.
+#[tauri::command]
+pub async fn pasted_image(name: String) -> Result<tauri::ipc::Response, String> {
+    let plain = name.len() <= 40 && name.split_once('.').is_some_and(|(stem, ext)| stem.chars().all(|c| c.is_ascii_hexdigit()) && ext.chars().all(|c| c.is_ascii_alphanumeric()));
+    if !plain { return Err("Not a pasted image.".into()) }
+    let data = thoughtweb::root().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || std::fs::read(pasted_dir(&data).join(&name)))
+        .await.map_err(|e| e.to_string())?.map(tauri::ipc::Response::new).map_err(|_| "Image unavailable".to_string())
+}
+
+/// Copies pasted images into the run's folder at .bridge/attachments/, where every AI can open them. They're kept
+/// out of Git (the repository's info/exclude), so a screenshot of a bug doesn't become part of the project.
+fn attach_images(tree: &Path, git_dir: &Path, data: &Path, images: &[String]) -> Result<(), String> {
+    if images.is_empty() { return Ok(()) }
+    let allowed = pasted_dir(data);
+    let target = tree.join(".bridge/attachments");
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    for image in images.iter().take(10) {
+        // Names only (as save_pasted_image made them), so nothing outside the pasted folder can be copied in.
+        let plain = image.len() <= 40 && image.split_once('.').is_some_and(|(stem, ext)| stem.chars().all(|c| c.is_ascii_hexdigit()) && ext.chars().all(|c| c.is_ascii_alphanumeric()));
+        if !plain { return Err("Only images pasted into Bridge can be attached.".into()) }
+        let source = allowed.join(image);
+        if !source.is_file() { return Err(format!("The pasted image {image} is gone. Paste it again.")) }
+        std::fs::copy(&source, target.join(image)).map_err(|e| e.to_string())?;
+    }
+    let exclude = git_dir.join("info/exclude");
+    let current = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !current.lines().any(|l| l.trim() == ".bridge/attachments/") {
+        let _ = std::fs::create_dir_all(git_dir.join("info"));
+        let _ = std::fs::write(&exclude, format!("{current}{}.bridge/attachments/\n", if current.is_empty() || current.ends_with('\n') { "" } else { "\n" }));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn agent_run(
@@ -659,13 +712,15 @@ pub fn agent_run(
     history_index: Option<String>,
     allow: Option<Vec<String>>,
     grant: Option<String>,
+    images: Option<Vec<String>>,
 ) -> Result<String, String> {
     let approval = Approval { allow: allow.unwrap_or_default(), grant: grant.filter(|g| g == "network" || g == "full") };
     let draft = draft.unwrap_or(false);
     let binary = locate(&agent).ok_or_else(|| format!("{agent} is not installed or not on a known PATH."))?;
     let instruction = instruction.trim();
-    if instruction.is_empty() || instruction.len() > 20_000 {
-        return Err("Enter an instruction of at most 20,000 characters.".into());
+    // Pasted logs and files can be long; the CLIs take up to about 1 MB of arguments, so stay well under that.
+    if instruction.is_empty() || instruction.len() > 200_000 {
+        return Err("This message is over 200,000 characters. Put the long part in a file in the project and point the AI to it.".into());
     }
     // The commit says what was asked, so the project's history reads as the work itself.
     let subject = commit_subject(instruction, &agent);
@@ -681,6 +736,7 @@ pub fn agent_run(
     let tree = worktree(&project_dir, &worktrees_root(&workspace)?, &branch, base.as_deref())?;
     let started_at = git(&tree, &["rev-parse", "HEAD"]).ok();
     let git_dir = PathBuf::from(git(&tree, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
+    attach_images(&tree, &git_dir, &data, images.as_deref().unwrap_or_default())?;
     let history_file = if draft {
         history_index.filter(|index| !index.is_empty() && index.len() <= 256_000).map(|index| -> Result<_, String> {
             let folder = tempfile::Builder::new().prefix("bridge-project-history-").tempdir()
@@ -979,7 +1035,7 @@ fn repo_is_private(tree: &Path) -> bool {
 pub(crate) fn data_allowed(tree: &Path) -> bool { !code_only_project(tree) && repo_is_private(tree) }
 
 /// A project marked code-only (`git config bridge.codeOnly true` in its folder): only code goes to GitHub, never
-/// its data or outputs; Bridge asks before putting its chats' work into main, and keeps conversations from
+/// its data or outputs, and Bridge keeps conversations from
 /// outside Bridge out of its memory files. The setting lives in the repository, so every Bridge copy of it agrees.
 pub(crate) fn code_only_project(tree: &Path) -> bool {
     git(tree, &["config", "--bool", "--get", "bridge.codeOnly"]).is_ok_and(|v| v.trim() == "true")
@@ -1051,6 +1107,8 @@ mod fold_tests {
             git(tree, &["add", "-A"]).unwrap();
             git(tree, &["commit", "-qm", "Project: Personal Website"]).unwrap();
         }
+        let vague = super::commit_subject("Project: X\n\nRecent exchange:\nUser: Add a footer line\nClaude: Done\n\nLatest user message:\nundo that", "claude");
+        assert_eq!(vague, "undo that: Add a footer line");
         let subject = super::commit_subject("Project: Personal Website\nLatest user message:\nUse Georgia for the headings\nand more", "claude");
         super::fold_run(tree, start.trim(), &subject).unwrap();
         assert_eq!(git(tree, &["rev-list", "--count", &format!("{}..HEAD", start.trim())]).unwrap().trim(), "1");
@@ -1107,8 +1165,17 @@ pub(crate) fn commit_subject(instruction: &str, agent: &str) -> String {
     // A chat's instruction starts with the project's memory; the request itself follows "Latest user message:".
     let request = instruction.split_once("Latest user message:\n").map(|(_, rest)| rest).unwrap_or(instruction);
     let line = request.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
-    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut line = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() { return format!("{agent} project update") }
+    // "Undo that" or "do it again" says nothing on its own in the history: name what it refers to, the last request.
+    let vague = line.split_whitespace().count() <= 4
+        && line.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "that" | "it" | "this" | "again" | "those" | "same"));
+    if vague {
+        if let Some(previous) = instruction.rsplit("Recent exchange:\nUser: ").next().filter(|_| instruction.contains("Recent exchange:\nUser: ")) {
+            let previous = previous.lines().next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+            if !previous.is_empty() { line = format!("{}: {previous}", line.trim_end_matches(['.', '!'])) }
+        }
+    }
     if line.chars().count() <= 72 { return line }
     format!("{}…", line.chars().take(71).collect::<String>().trim_end())
 }

@@ -3,6 +3,8 @@
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const SERVER: &str = "http://127.0.0.1:11434";
 
@@ -28,13 +30,75 @@ fn embed_model() -> String { let m = MODELS.read().unwrap(); if m.1.is_empty() {
 /// Keeps the models in memory between prompts, so only the first call of a session waits for loading.
 const KEEP_ALIVE: &str = "30m";
 
+/// One context size for every writing request: Ollama reloads the model (about a second) whenever it changes.
+const CONTEXT: u32 = 6144;
+
+/// Ask goes first. While someone is waiting for an answer, background work (the overview, labels, filing) holds back,
+/// and a background request already running is cancelled and run again afterwards. Cancelling is safe here: tested
+/// Dec 2 on Ollama 0.40, the next request after a cancelled one answered in 0.3 s.
+static URGENT_RUNNING: AtomicUsize = AtomicUsize::new(0);
+static URGENT_UNTIL: AtomicU64 = AtomicU64::new(0);
+fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
+fn urgent_waiting() -> bool { URGENT_RUNNING.load(Ordering::SeqCst) > 0 || now_ms() < URGENT_UNTIL.load(Ordering::SeqCst) }
+
+/// The app says a question is being asked (it searches first, then calls `local_answer`), so background work steps
+/// aside before the answer is even requested. Lapses on its own after 45 s in case the app never says it's done.
+#[tauri::command]
+pub fn local_priority(on: bool) {
+    URGENT_UNTIL.store(if on { now_ms() + 45_000 } else { 0 }, Ordering::SeqCst);
+}
+
+struct Urgent;
+impl Urgent { fn start() -> Self { URGENT_RUNNING.fetch_add(1, Ordering::SeqCst); Urgent } }
+impl Drop for Urgent { fn drop(&mut self) { URGENT_RUNNING.fetch_sub(1, Ordering::SeqCst); } }
+
+fn with_context(path: &str, body: &Value) -> Value {
+    let mut body = body.clone();
+    if path == "/api/chat" { body["options"]["num_ctx"] = json!(CONTEXT); }
+    body
+}
+
 /// One request to the local Ollama server. curl ships with macOS, so Bridge needs no HTTP library for this.
+/// Writing requests are background work unless made through `post_urgent`; embeddings are quick and never wait.
 fn post(path: &str, body: &Value, seconds: u32) -> Result<Value, String> {
+    let body = with_context(path, body);
+    if path != "/api/chat" { return send(path, &body, seconds) }
+    // Waits out an answer at most this long, then goes ahead anyway.
+    let give_up = Instant::now() + Duration::from_secs(120);
+    let mut tries = 0;
+    loop {
+        while urgent_waiting() && Instant::now() < give_up { std::thread::sleep(Duration::from_millis(150)); }
+        let mut child = spawn(path, &body, seconds)?;
+        let cancelled = loop {
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(_) => break false,
+                None if tries < 3 && urgent_waiting() && Instant::now() < give_up => { let _ = child.kill(); let _ = child.wait(); break true }
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        if cancelled { tries += 1; continue }
+        return finish(child)
+    }
+}
+
+/// A request someone is waiting on (an answer): runs at once and makes background work step aside.
+fn post_urgent(path: &str, body: &Value, seconds: u32) -> Result<Value, String> {
+    let _urgent = Urgent::start();
+    send(path, &with_context(path, body), seconds)
+}
+
+fn send(path: &str, body: &Value, seconds: u32) -> Result<Value, String> { finish(spawn(path, body, seconds)?) }
+
+fn spawn(path: &str, body: &Value, seconds: u32) -> Result<std::process::Child, String> {
     let mut child = Command::new("/usr/bin/curl")
         .args(["-sS", "--fail", "--max-time", &seconds.to_string(), "-H", "Content-Type: application/json", "--data-binary", "@-", &format!("{SERVER}{path}")])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| e.to_string())?;
     child.stdin.take().ok_or("No input")?.write_all(body.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    Ok(child)
+}
+
+fn finish(child: std::process::Child) -> Result<Value, String> {
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("The local model isn't available: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -203,12 +267,12 @@ fn answer(question: &str, sources: &[(String, String, String)]) -> Result<String
     let list: String = sources.iter().take(8).enumerate()
         .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(700).collect::<String>())).collect();
     let user = format!("Question: {}\n\nRecords from the project's history, oldest first:\n{list}", question.chars().take(300).collect::<String>());
-    let reply = post("/api/chat", &json!({
+    let reply = post_urgent("/api/chat", &json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "properties": { "answer": { "type": "string" } }, "required": ["answer"] },
         "options": { "temperature": 0, "num_predict": 320 },
         "messages": [
-            { "role": "system", "content": "You answer questions about what has already been done in a project, using only the records given. Say directly whether it was tried, when, and what came of it. If several attempts are in the records, go through them in order, one short clause each with its result, then say where it stands now. At most four sentences. Cite records as [1], [2]. If the records don't cover it, say it doesn't look like it was tried. Don't add advice. Reply as JSON {\"answer\": \"...\"}." },
+            { "role": "system", "content": "You answer questions about what has already been done in a project, using only the records given. Say directly whether it was tried, when, and what came of it. If several attempts are in the records, go through them in order, one short clause each with its result, then say where it stands now. At most four sentences. Cite records as [1], [2]. Use only facts and dates written in the records; never add a year, date, cause or detail that isn't there. If the records don't cover it, say it doesn't look like it was tried. The last item may be titled \"Where the project stands now\": it's a summary, not a record or version, so use it for what is current (\"the latest\", \"now\") but never name it, call it a version, or cite it. Don't add advice. Reply as JSON {\"answer\": \"...\"}." },
             { "role": "user", "content": user },
         ],
     }), 90)?;

@@ -194,6 +194,25 @@ pub async fn project_changes(path: String, from: String, to: String) -> Result<V
     tauri::async_runtime::spawn_blocking(move || changes(Path::new(&path), &from, &to)).await.map_err(|e| e.to_string())?
 }
 
+/// The code a range changed, as a unified diff (Bridge's own .bridge folder left out), cut at 400 KB.
+pub fn diff(path: &Path, from: &str, to: &str) -> Result<String, String> {
+    let commit = |s: &str| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '^');
+    if !commit(from) || !commit(to) { return Err("Not a commit".into()) }
+    let mut out = git(path, &["diff", "--no-renames", "--no-color", "-U3", from, to, "--", ".", ":(exclude).bridge"])?;
+    if out.len() > 400_000 {
+        let mut end = 400_000;
+        while !out.is_char_boundary(end) { end -= 1 }
+        out.truncate(end);
+        out.push_str("\n… (diff cut short; it's over 400 KB)\n");
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn project_diff(path: String, from: String, to: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || diff(Path::new(&path), &from, &to)).await.map_err(|e| e.to_string())?
+}
+
 /// The project's GitHub repository as "owner/name" and its web address, when its origin is on GitHub.
 pub fn github_remote(path: &Path) -> Option<(String, String)> {
     let url = git(path, &["remote", "get-url", "origin"]).ok()?;

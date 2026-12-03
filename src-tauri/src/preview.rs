@@ -215,7 +215,7 @@ fn respond(mut stream: TcpStream) {
     if method == "GET" && target.starts_with("/replay-") {
         let page = replay_pages().lock().unwrap().iter().find(|(key, _)| key == target).map(|(_, html)| html.clone());
         if let Some(body) = page {
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; base-uri 'none'; form-action 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", body.len());
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline' {CHART_LIBRARIES}; style-src 'unsafe-inline' https://fonts.googleapis.com {CHART_LIBRARIES}; font-src data: https://fonts.gstatic.com; img-src data: blob:; base-uri 'none'; form-action 'none'\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", body.len());
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(&body);
             return;
@@ -498,6 +498,10 @@ mod tests {
 }
 
 static REPLAYS: OnceLock<Mutex<Vec<(String, Vec<u8>)>>> = OnceLock::new();
+
+/// Where an interactive chart may load its charting library from. The page stays sandboxed and can't send
+/// anything anywhere (no connect-src), so its data stays on this Mac.
+const CHART_LIBRARIES: &str = "https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com https://cdn.plot.ly";
 
 fn replay_pages() -> &'static Mutex<Vec<(String, Vec<u8>)>> {
     REPLAYS.get_or_init(Default::default)

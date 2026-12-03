@@ -68,27 +68,31 @@ export function rankSearch(items: SearchItem[], query: string, meanings?: number
   return ranked.filter(match => !meanings || match.score >= top * 0.7).slice(0, 12)
 }
 
-/** Whether a message reads as a question about the project rather than a request for the AI. */
 /**
  * Whether a message reads as a question about the project rather than a request for work. Questions go to the
  * project's memory first (free, on this Mac); "Ask the AI instead" sends them on when memory doesn't cover it.
  */
 export function looksLikeQuestion(text: string) {
   const t = text.trim().toLowerCase()
-  // "Can you add…?" asks for work, even with a question mark.
-  if (/^(?:please\s+)?(?:can|could|would|will) you\s+(?:add|make|change|fix|build|create|update|remove|delete|write|run|rerun|try|implement|refactor|move|rename|chart|plot|graph)\b/.test(t)) return false
-  if (/^how about\b/.test(t)) return false
-  // Asking to see something made (a chart, a screenshot, how a page looks) is work for the AI, even phrased "show me what…".
-  if (/\b(?:looks? like|chart|graph|plot|screenshot|preview|picture|image|visuali[sz]e|diagram|mock-?up)\b/.test(t) && !/\b(?:did|have) we\b|\btried\b/.test(t)) return false
-  return /\?$/.test(t)
-    || /^(?:quick question|question)\b|no code changes?\b/.test(t)
-    || /^(?:did|have|has|had|what|what's|whats|when|why|which|where|who|was|were|is|are|do we|does|show me|find|remind me|tell me|summari[sz]e|recap)\b/.test(t)
-    || /^how (?:many|much|long|often|does|do|did|is|are|was|were|far)\b/.test(t)
+  // Ask answers from the project's record of past work. Questions about the code as it is now
+  // ("where is the email defined?", "does the build pass?") need an AI that reads the files.
+  const past = /\b(?:did|have|had) (?:we|i|you)\b|\bwe(?:'ve| have| had)\b|\b(?:tried|decided|dropped|chose|picked|reverted|ago|last time|earlier|before|previous(?:ly)?|history|so far|originally|we used to|ever)\b|\bwhy (?:did|was|were|is there)\b|\bwhat (?:came of|happened)\b/
+  if (/^(?:remind me|recap|summari[sz]e (?:what|the (?:project|history|work))|what(?:'s| is| has) (?:been )?(?:changed|done|left|open)|where (?:are|did) we|what(?:'s| is) the (?:status|plan)|catch me up)\b/.test(t)) return true
+  // "What made it faster?", "when did the font change", "which version was fastest?": past tense right after the question word.
+  if (/^(?:what|when|which|who|why|how)\b(?:\s+\w+){0,3}?\s+(?:was|were|did|made|went|got|came|broke|took|\w+ed)\b/.test(t) && !/\b(?:is|are|does|do)\b/.test(t.split(/\s+/).slice(0, 2).join(' '))) return true
+  // "What's the Lighthouse score now?", "what is the latest load time?": where a recorded result stands. Not questions
+  // about the code itself ("what's the current branch?", "what does this function return now?").
+  if (/^(?:what(?:'s|s| is| are)?|which|how (?:fast|slow|big|many|much|good))\b/.test(t) && /\b(?:now|currently|current|latest|at the moment|these days|right now)\b/.test(t)
+    && !/\b(?:file|function|component|class|branch|code|defined|import|error|bug|line|does|do)\b/.test(t)) return true
+  if (/\bversions?\b|\bv\d+\b/.test(t) && /\?$|^(?:what|which|when|how|did|was|were)\b/.test(t)) return true
+  return past.test(t) && /\?$|^(?:did|have|has|had|what|what's|whats|when|why|which|where|who|was|were|is|are|do we|does|show me|find|tell me|how)\b/.test(t)
 }
 
 /** Answers a question asked in the bottom bar from the project's saved history. */
-export function ProjectSearch({ query, items, open, close, escalate, escalateTo }: {
+export function ProjectSearch({ query, items, overview, open, close, escalate, escalateTo }: {
   query: string; items: SearchItem[]; open: (ref: string) => void; close: () => void
+  /** The project overview: where things stand now, so "the latest version" means the latest, not the closest match. */
+  overview?: { text: string; at: string }
   /** Sends the question to the chosen AI instead, when memory doesn't answer it. */
   escalate?: (question: string) => void; escalateTo?: string
 }) {
@@ -102,11 +106,14 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
     if (!q) { setResults(null); setAnswer(null); return }
     setAnswer(null)
     let live = true
-    const timer = window.setTimeout(async () => {
+    const timer = window.setTimeout(() => void (async () => {
       const fallback = rankSearch(items, q)
       const byMeaning = ready === true && items.length > 0
       // Keyword matches show only if the meaning-based ones take more than 1.5 s, so the list doesn't jump.
       if (!byMeaning) { setResults({ query: q, matches: fallback, byMeaning: false }); return }
+      // The local AI puts background work (like the overview) aside until this question is answered.
+      urgent = true
+      void invoke('local_priority', { on: true }).catch(() => undefined)
       const keywordsLater = window.setTimeout(() => { if (live) setResults(current => current?.query === q ? current : { query: q, matches: fallback, byMeaning: false }) }, 1500)
 
       const docs = items.map(item => `search_document: ${item.title}. ${item.text.slice(0, 1500)}`)
@@ -128,7 +135,13 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
       const history = /\b(?:try|tried|attempt\w*|did we|have we|before|history|changed?|last time|earlier|used to)\b/i.test(q)
       const picked = [...matches].filter(m => !history || m.kind !== 'file').sort((a, b) => b.score - a.score).slice(0, 8)
         .sort((a, b) => dateOf(a.at) - dateOf(b.at))
-      const sources = picked.map(m => ({ title: m.title, date: when(m.at), text: `${m.status ? `${statusWords[m.status] ?? m.status}. ` : ''}${m.text}` }))
+      // Full dates with the year: given "Dec 2" alone, the small model guesses a year.
+      const fullDate = (at: string) => dateOf(at) ? new Date(dateOf(at)).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'undated'
+      const sources = picked.map(m => ({ title: m.title, date: fullDate(m.at), text: `${m.status ? `${statusWords[m.status] ?? m.status}. ` : ''}${m.text}` }))
+      // Last, the overview: a summary of where the project stands now. It isn't a record, so it's never cited.
+      const summary = overview?.text.replace(/\s*\[\d+\]/g, '').trim()
+      if (summary) sources.push({ title: 'Where the project stands now', date: fullDate(overview!.at), text: summary })
+      const records = picked.length
       try {
         // The same question over the same records gets the answer the local AI gave before, at once.
         const cacheKey = JSON.stringify([q.toLowerCase(), sources.map(s => `${s.title}|${s.date}|${s.text.length}`)])
@@ -137,7 +150,7 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
         // The small model sometimes writes "[1, 3]" or cites a record that wasn't given. Keep the answer: split
         // grouped citations, drop only numbers that don't exist, and show an uncited answer as plain text.
         const text = raw.replace(/\[(\d+(?:\s*,\s*\d+)+)\]/g, (_, list: string) => list.split(',').map(n => `[${n.trim()}]`).join(''))
-          .replace(/\[(\d+)\]/g, (cite, n: string) => Number(n) >= 1 && Number(n) <= sources.length ? cite : '').trim()
+          .replace(/\[(\d+)\]/g, (cite, n: string) => Number(n) >= 1 && Number(n) <= records ? cite : '').trim()
         if (text && !answers[cacheKey]) try {
           const kept = Object.entries({ ...answers, [cacheKey]: raw }).slice(-300)
           localStorage.setItem(ANSWERS, JSON.stringify(Object.fromEntries(kept)))
@@ -146,9 +159,11 @@ export function ProjectSearch({ query, items, open, close, escalate, escalateTo 
       } catch {
         if (live) setAnswer({ query: q, text: '' })
       }
-    }, 50)
-    return () => { live = false; window.clearTimeout(timer) }
-  }, [q, items, ready])
+    })().finally(() => release()), 50)
+    let urgent = false
+    const release = () => { if (urgent) { urgent = false; void invoke('local_priority', { on: false }).catch(() => undefined) } }
+    return () => { live = false; window.clearTimeout(timer); release() }
+  }, [q, items, ready, overview?.text])
 
   const terms = words(q)
   const shown = results?.query === q ? results : null

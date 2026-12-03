@@ -41,6 +41,18 @@ export function StartScreen({ workspaces, initial, current, open, created, close
   const [parent, setParent] = useState('')
   const [about, setAbout] = useState('')
   useEffect(() => { invoke<string>('project_default_parent').then(setParent).catch(() => {}) }, [])
+  // Esc steps back to the start, then closes this screen when a project is open behind it.
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || working) return
+      if ((event.target as HTMLElement | null)?.closest('textarea, input') && (event.target as HTMLInputElement).value) return
+      event.preventDefault()
+      if (step !== 'home' && !initial?.step) setStep('home')
+      else if (current) close()
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  })
   const [name, setName] = useState('')
   const [folder, setFolder] = useState('')
   const slug = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'project'

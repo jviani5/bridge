@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { paneHandlers } from './SidePane'
 import { ArrowUpRight, ChevronDown, ChevronRight, CornerUpLeft, FileDiff, GitBranch, History, Undo2 } from 'lucide-react'
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { changeChips, promptLabel } from './Experiment'
@@ -17,7 +18,7 @@ import type { Target } from './Composer'
  * becomes a checkpoint on the map, so the history reads top-down like a changelog.
  */
 export type Turn = { prompt: string; reply: string; speaker: string; commit?: string; at?: string; chapter?: string }
-export type Chapter = { id: string; at: string; node?: string; /** The component this part of the chat belongs to, filed when it was sent. */ component?: string; /** A history entry proposed for the repository, waiting for review. */ proposed?: { id: string; branch: string; url?: string }; /** The checkpoint fields last written, so later chapter changes update it once. */ synced?: string }
+export type Chapter = { id: string; at: string; node?: string; /** The component this part of the chat belongs to, filed when it was sent. */ component?: string; /** The history entry written to the repository: in main, or waiting for review when main may deploy. */ proposed?: { id: string; branch: string; url?: string; merged?: boolean }; /** The checkpoint fields last written, so later chapter changes update it once. */ synced?: string }
 export type Thread = {
   /** Also the run's identity: its work happens on branch draft/<id>. */
   id: string
@@ -191,7 +192,8 @@ export function chapterViews(graph: Graph, thread: Thread, turns: (Turn & { runn
     const chips = node ? changeChips(node, parent) : chipsFromReplies(saved, graph.nodes.find(n => n.id === thread.parentNode))
     const running = own.some(t => t.running)
     const to = [...own].reverse().find(t => t.commit)?.commit
-    const range = to && before && to !== before ? { from: before, to } : undefined
+    // A chat started from the project as it is has no base: its first change is one commit, so it starts at that commit's parent.
+    const range = to && to !== before ? { from: before ?? `${to}^`, to } : undefined
     if (to) before = to
     const label = !saved[0] ? (own.length ? 'Current message' : 'New chapter') : saved[0].speaker === 'Bridge' ? saved[0].prompt
       : saved.length > 1 ? promptLabel(saved.map(t => gist(t.prompt)).join('\n')) : promptLabel(saved[0].prompt)
@@ -244,6 +246,74 @@ function useFiles(path: string | undefined, range: ChapterView['range']) {
   }, [key])
   return result?.key === key ? result.files : changeCache.get(key)
 }
+const attachedLine = /\n*Attached images? \(open to see\): ((?:\.bridge\/attachments\/[0-9a-f]{16}\.\w+(?:, )?)+)\s*$/
+/** A sent message: its words, and any images pasted into it as small previews (click for full size). */
+export function PromptText({ text }: { text: string }) {
+  const match = attachedLine.exec(text)
+  if (!match) return <Linked text={text} />
+  const names = match[1].split(', ').map(path => path.split('/').at(-1)!)
+  return <><Linked text={text.slice(0, match.index)} /><span className="bubble-images">{names.map(name => <PastedImage key={name} name={name} />)}</span></>
+}
+/** Web addresses in a sent message open beside the chat, like the ones in replies. */
+function Linked({ text }: { text: string }) {
+  const parts = text.split(/(https?:\/\/[^\s<>()`'"]+[^\s<>()`'".,;:!?])/)
+  return <>{parts.map((part, i) => i % 2 ? <a key={i} href={part} className="pane-link" title="Open beside the chat · ⌘-click for your browser" {...paneHandlers({ kind: 'web', url: part })}>{part}</a> : part)}</>
+}
+function PastedImage({ name }: { name: string }) {
+  const [url, setUrl] = useState<string>()
+  useEffect(() => {
+    let objectUrl = ''
+    let live = true
+    void invoke<ArrayBuffer>('pasted_image', { name }).then(bytes => {
+      if (!live) return
+      objectUrl = URL.createObjectURL(new Blob([bytes], { type: name.endsWith('.png') ? 'image/png' : name.endsWith('.gif') ? 'image/gif' : name.endsWith('.webp') ? 'image/webp' : 'image/jpeg' }))
+      setUrl(objectUrl)
+    }).catch(() => undefined)
+    // Not revoked: the panel can keep showing it after this message scrolls away.
+    return () => { live = false }
+  }, [name])
+  return url ? <img src={url} alt="Attached image" title="Click to open beside the chat" {...paneHandlers({ kind: 'image', src: url, title: name })} /> : <small className="muted">Image</small>
+}
+
+/** What a part of the chat changed, file by file, as added and removed lines; opened from "Changed …" under it. */
+function DiffView({ path, range, close, workspace, draft }: { path: string; range: NonNullable<ChapterView['range']>; close: () => void; workspace: string; draft: string }) {
+  const [text, setText] = useState<string>()
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let live = true
+    void invoke<string>('project_diff', { path, from: range.from, to: range.to }).then(t => { if (live) setText(t) }).catch(e => { if (live) setError(String(e)) })
+    return () => { live = false }
+  }, [path, range.from, range.to])
+  const files = (text ?? '').split(/^(?=diff --git )/m).filter(Boolean).map(chunk => {
+    const name = /^diff --git a\/(.+?) b\//.exec(chunk)?.[1] ?? 'file'
+    const lines = chunk.split('\n')
+    const start = lines.findIndex(l => l.startsWith('@@'))
+    const binary = /^Binary files/m.test(chunk)
+    const deleted = /^deleted file mode/m.test(chunk)
+    // The first line this change added or edited, in the new file (the hunk header counts from the context above it).
+    let line: number | undefined
+    let at = Number(/^@@ -\d+(?:,\d+)? \+(\d+)/m.exec(chunk)?.[1]) || 0
+    for (const text of start < 0 ? [] : lines.slice(start + 1)) {
+      if (text.startsWith('@@')) break
+      if (text.startsWith('+')) { line = at; break }
+      if (text.startsWith('-')) { line = at; break }
+      at++
+    }
+    return { name, binary, deleted, line, body: binary || start < 0 ? [] : lines.slice(start),
+      added: lines.filter(l => l.startsWith('+') && !l.startsWith('+++')).length, removed: lines.filter(l => l.startsWith('-') && !l.startsWith('---')).length }
+  })
+  return <div className="diff-view">
+    <header><strong>What changed</strong><button type="button" className="button subtle" onClick={close}>Hide</button></header>
+    {error ? <p className="error-text">{error}</p> : text === undefined ? <p className="muted">Reading the changes…</p> : !files.length ? <p className="muted">No code changes.</p>
+      : files.map(file => <details key={file.name} open={files.length <= 3}>
+        <summary>{file.binary || file.deleted ? <span className="diff-name">{file.name}</span>
+          : <span className="diff-name pane-link" role="link" tabIndex={0} title={`Open ${file.name} beside the chat`}
+            {...paneHandlers({ kind: 'file', workspace, draft, path: file.name, line: file.line })}>{file.name}</span>}<span className="diff-add">+{file.added}</span><span className="diff-del">−{file.removed}</span></summary>
+        {file.binary ? <p className="muted">Binary file (an image or similar)</p> : <pre className="diff-body">{file.body.map((line, i) =>
+          <span key={i} className={line.startsWith('@@') ? 'hunk' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : undefined}>{line || ' '}</span>)}</pre>}
+      </details>)}
+  </div>
+}
 function FileChip({ files }: { files?: FileChange[] }) {
   if (!files?.length) return null
   const added = files.filter(f => f.status === 'A').length, removed = files.filter(f => f.status === 'D').length
@@ -275,7 +345,7 @@ function ChapterBlock({ view, open, select, projectPath, renderReply, revert, tr
     </div>}
     {open && <div className="chapter-turns">
       {view.turns.map((turn, i) => <Fragment key={i}>
-        <div className={`bubble you${turn.speaker === 'Bridge' ? ' system' : ''}`}>{turn.prompt}</div>
+        <div className={`bubble you${turn.speaker === 'Bridge' ? ' system' : ''}`}><PromptText text={turn.prompt} /></div>
         {turn.reply.trim() && <div className="bubble ai">{(i === 0 || view.turns[i - 1].speaker !== turn.speaker) && <span className="who">{turn.speaker}</span>}{renderReply(turn)}</div>}
       </Fragment>)}
       {footer}
@@ -364,9 +434,11 @@ const canonical = (word: string) => sameAs.find(group => group.some(w => word.st
 const topicsOf = (text: string) => new Set(topicWords(text).map(canonical))
 /**
  * Earlier prompts like this one. Prompt vectors alone mislead in one project (unrelated prompts reach 0.81), so a match
- * needs a topic in common (synonyms count; words in most of the project's prompts don't) and 0.70 or more, or 0.86 alone.
+ * needs a topic in common (synonyms count; words in most of the project's prompts don't) and 0.84 or more, or 0.90 alone.
+ * Measured Dec 2: real repeats scored 0.86–0.96; unrelated prompts sharing a word ("file", "long") 0.70–0.82.
+ * Messages in the conversation on screen are left out: you can already see them.
  */
-function similarPrompts(prompt: string, at: string | undefined, pool: PastTurn[]) {
+function similarPrompts(prompt: string, at: string | undefined, pool: PastTurn[], visible: Turn[] = []) {
   const mine = vectorOf(prompt)
   if (!mine) return []
   const counts = new Map<string, number>()
@@ -375,6 +447,7 @@ function similarPrompts(prompt: string, at: string | undefined, pool: PastTurn[]
   const topics = [...topicsOf(prompt)].filter(w => !common(w))
   return pool.flatMap(past => {
     if (past.prompt === prompt || !past.reply.trim() || (at && past.at && past.at >= at)) return []
+    if (visible.some(turn => turn.prompt === past.prompt && turn.at === past.at)) return []
     const key = `${prompt}\u0000${past.prompt}`
     let score = scoreCache.get(key)
     if (score === undefined) {
@@ -385,7 +458,7 @@ function similarPrompts(prompt: string, at: string | undefined, pool: PastTurn[]
     }
     const theirs = topicsOf(past.prompt)
     const shared = topics.some(w => theirs.has(w))
-    return score >= 0.86 || (score >= 0.7 && shared) ? [{ past, score }] : []
+    return score >= 0.9 || (score >= 0.84 && shared) ? [{ past, score }] : []
   }).sort((a, b) => (b.past.at ?? '').localeCompare(a.past.at ?? '')).slice(0, 5).map(x => x.past)
 }
 
@@ -397,10 +470,10 @@ function outcome(reply: string) {
 }
 
 /** Under a prompt: the earlier prompts like it, folded into one line; open, a summary of what came of them and each one raw. */
-function SimilarPrompts({ prompt, at, pool, startOpen, jump, renderPast }: { prompt: string; at?: string; pool: PastTurn[]; startOpen: boolean; jump: (anchor: string) => void; renderPast: (past: PastTurn) => ReactNode }) {
+function SimilarPrompts({ prompt, at, pool, visible, startOpen, jump, renderPast }: { prompt: string; at?: string; pool: PastTurn[]; visible?: Turn[]; startOpen: boolean; jump: (anchor: string) => void; renderPast: (past: PastTurn) => ReactNode }) {
   const [open, setOpen] = useState(startOpen)
   const [all, setAll] = useState(false)
-  const matches = similarPrompts(prompt, at, pool)
+  const matches = similarPrompts(prompt, at, pool, visible)
   const summary = open && matches.length ? aiSummary(matches.map(m => `You: ${m.prompt.slice(0, 400)}\n${m.speaker}: ${m.reply.slice(-600)}`).join('\n\n')) : undefined
   if (!matches.length) return null
   return <div className={`similar-prompts${open ? ' open' : ''}`}>
@@ -446,10 +519,10 @@ function DraftSync({ view, fallback }: { view: ChapterView; fallback?: string })
     try {
       const result = await invoke<Promotion>('merge_draft', { workspace, project, branch, commit, label: view.label })
       if (result.kind === 'conflict') setConflict(result)
-      else setNote(result.message)
+      // Done: the line itself now says it's in main, so no extra note.
     } catch (error) { setNote(String(error)) } finally { setBusy(false); load() }
   }
-  const where = state.merged ? `In ${state.main} on GitHub` : state.pushed ? 'Backed up to GitHub' : 'Saved on this Mac'
+  const where = state.merged ? `In ${state.main}` : state.pushed ? 'Backed up to GitHub' : 'Saved on this Mac'
   return <div className="draft-sync">
     <span className="draft-where">{where}</span>
     {commit && state.remote && !state.merged &&
@@ -470,6 +543,7 @@ function ConversationPart({ view, projectPath, renderReply, actions, footer, cur
   pastTurns?: PastTurn[]; jump: (anchor: string) => void; renderPast: (past: PastTurn) => ReactNode
 }) {
   const files = useFiles(projectPath, view.range)
+  const [showDiff, setShowDiff] = useState(false)
   const last = view.turns.at(-1)
   const restoredVersion = view.turns.length === 1 && last?.speaker === 'Bridge'
     ? /^Revert to “(.+)”$/.exec(last.prompt)?.[1]
@@ -505,8 +579,8 @@ function ConversationPart({ view, projectPath, renderReply, actions, footer, cur
     {view.turns.map((turn, i) => {
       const before = i === 0 ? previousSpeaker : view.turns[i - 1].speaker
       return <Fragment key={i}>
-        <div className={`bubble you${turn.speaker === 'Bridge' ? ' system' : ''}`} id={turnAnchor(turn)}>{turn.prompt}</div>
-        {turn.speaker !== 'Bridge' && <SimilarPrompts prompt={turn.prompt} at={turn.at} pool={pastTurns} startOpen={false} jump={jump} renderPast={renderPast} />}
+        <div className={`bubble you${turn.speaker === 'Bridge' ? ' system' : ''}`} id={turnAnchor(turn)}><PromptText text={turn.prompt} /></div>
+        {turn.speaker !== 'Bridge' && <SimilarPrompts prompt={turn.prompt} at={turn.at} pool={pastTurns} visible={view.turns} startOpen={false} jump={jump} renderPast={renderPast} />}
         {/* While the AI works, its progress sits right under the prompt and the reply streams in below it. */}
         {view.running && i === view.turns.length - 1 && footer}
         {turn.reply.trim() && <div className="bubble ai">{before !== turn.speaker && <span className="who">{turn.speaker}</span>}{renderReply(turn)}</div>}
@@ -517,10 +591,11 @@ function ConversationPart({ view, projectPath, renderReply, actions, footer, cur
     {charts.length > 0 && last && <div className="bubble ai convo-chart">{renderReply({ ...last, reply: charts.map(path => `![${path.split('/').at(-1)}](${path})`).join('\n\n') })}</div>}
     {/* One quiet line: what changed and where it's saved. Next steps show only while pointing at this part. */}
     {!view.running && last?.commit && <div className="convo-changed">
-      {!chartOnly && !!files?.length && <span className="change-files" title={files.map(f => f.path).join('\n')}>
-        Changed {files.slice(0, 2).map(f => f.path.split('/').at(-1)).join(', ')}{files.length > 2 ? ` +${files.length - 2}` : ''}</span>}
+      {!chartOnly && !!files?.length && <button type="button" className="change-files" aria-expanded={showDiff} title={`${files.map(f => f.path).join('\n')}\n\nShow what changed`} onClick={() => setShowDiff(v => !v)}>
+        Changed {files.slice(0, 2).map(f => f.path.split('/').at(-1)).join(', ')}{files.length > 2 ? ` +${files.length - 2}` : ''}</button>}
       <DraftSync key={last.commit} view={view} />
     </div>}
+    {showDiff && projectPath && view.range && <DiffView path={projectPath} range={view.range} close={() => setShowDiff(false)} workspace={view.thread.workspace} draft={view.thread.id} />}
     {changed && !chartOnly && view.node?.attachments.map(file => <Asset key={file.id} workspace={view.thread.workspace} file={file} />)}
     {!view.running && actions.some(action => action.run) && <div className="convo-actions">{actions.filter(action => action.run).map(action =>
       <button key={action.label} type="button" className="convo-action" title={action.detail} onClick={action.run}>{action.icon}{action.label}</button>)}</div>}

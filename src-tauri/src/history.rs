@@ -1,5 +1,6 @@
-//! Writes a project's long-term history back to its repository: one entry in docs/history/timeline.json,
-//! committed on its own branch and proposed as a pull request, because the repository is the source of truth.
+//! Writes a project's long-term history back to its repository: one entry in docs/history/timeline.json, committed
+//! straight to main (or, when main has workflows that may deploy, on its own branch as a pull request), because the
+//! repository is the source of truth.
 use crate::agents::{backup, fetch_from_github, git, release, worktree, worktrees_root};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -45,7 +46,7 @@ pub fn apply(doc: &mut Value, entry: Value, today: &str) -> Result<(), String> {
 }
 
 #[derive(Serialize, Debug)]
-pub struct Proposal { pub branch: String, pub url: Option<String>, pub note: String }
+pub struct Proposal { pub branch: String, pub url: Option<String>, pub note: String, pub merged: bool }
 
 /// Commits the entry on a fresh branch from GitHub's latest, pushes it, and opens a pull request to review.
 pub fn propose(project: &Path, root: &Path, entry: Value, today: &str, stamp: &str, from: &str) -> Result<Proposal, String> {
@@ -68,10 +69,17 @@ pub fn propose(project: &Path, root: &Path, entry: Value, today: &str, stamp: &s
         let message = format!("History: {name}\n\nProposed by Bridge from the chat group \"{from}\".");
         git(&tree, &["commit", "-q", "-m", &message])
             .or_else(|_| git(&tree, &["-c", "user.name=Bridge", "-c", "user.email=bridge@localhost", "commit", "-q", "-m", &message]))?;
+        // Straight into main, like a chat's work, unless main has workflows that may deploy.
+        if !crate::publish::main_deploys(project, &default) {
+            let tip = git(&tree, &["rev-parse", "HEAD"])?.trim().to_string();
+            if let Ok(crate::publish::Promotion::Complete { message }) = crate::publish::promote(project, &tip, &format!("History: {name}")) {
+                return Ok(Proposal { branch: default.clone(), url: None, note: message, merged: true })
+            }
+        }
         if !backup(&tree, &branch)? { return Err("This project isn't connected to GitHub.".to_string()) }
         let url = open_pull_request(project, &branch, &default, name, &entry, from);
         let note = if url.is_some() { String::new() } else { format!("Pushed {branch}; open a pull request on GitHub to review it.") };
-        Ok(Proposal { branch: branch.clone(), url, note })
+        Ok(Proposal { branch: branch.clone(), url, note, merged: false })
     })();
     let _ = release(&tree);
     result
@@ -169,15 +177,29 @@ mod tests {
         git(&project, &["push", "-q", "origin", "HEAD:refs/heads/main"]).unwrap();
         git(&project, &["remote", "set-head", "origin", "main"]).ok();
         let entry = json!({ "id": "side-rule-2026-11-30", "name": "Side rule", "start": "2026-11-30", "status": "current", "summary": "s", "result": { "trades": 39 } });
+        // No workflows on main: the entry goes straight in.
         let p = propose(&project, &trees, entry, "2026-11-30", "1", "Find side rule").unwrap();
-        assert_eq!(p.branch, "bridge/history-side-rule-2026-11-30-1");
+        assert!(p.merged, "{p:?}");
+        let main: Value = serde_json::from_str(&git(&remote, &["show", &format!("main:{FILE}")]).unwrap()).unwrap();
+        assert_eq!(main["timeline"][2]["name"], "Side rule");
+        assert_eq!(main["timeline"][0]["status"], "superseded");
+        // A main with workflows (which may deploy) gets a branch and a pull request instead.
+        git(&project, &["fetch", "-q", "origin", "main:refs/remotes/origin/main"]).unwrap();
+        git(&project, &["merge", "-q", "--ff-only", "refs/remotes/origin/main"]).unwrap();
+        std::fs::create_dir_all(project.join(".github/workflows")).unwrap();
+        std::fs::write(project.join(".github/workflows/deploy.yml"), "on: push\n").unwrap();
+        git(&project, &["add", "-A"]).unwrap();
+        git(&project, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "deploy"]).unwrap();
+        git(&project, &["push", "-q", "origin", "HEAD:refs/heads/main"]).unwrap();
+        let before = git(&remote, &["rev-parse", "main"]).unwrap();
+        let entry = json!({ "id": "other-2026-11-30", "name": "Other", "start": "2026-11-30", "status": "info" });
+        let p = propose(&project, &trees, entry, "2026-11-30", "2", "Other").unwrap();
+        assert!(!p.merged);
+        assert_eq!(p.branch, "bridge/history-other-2026-11-30-2");
         assert!(p.url.is_none(), "no pull request without a real GitHub repository");
         let pushed: Value = serde_json::from_str(&git(&remote, &["show", &format!("{}:{FILE}", p.branch)]).unwrap()).unwrap();
-        assert_eq!(pushed["timeline"][2]["name"], "Side rule");
-        assert_eq!(pushed["timeline"][0]["status"], "superseded");
-        // main is untouched until the pull request is merged, and the working copy is cleaned up.
-        let main: Value = serde_json::from_str(&git(&remote, &["show", &format!("main:{FILE}")]).unwrap()).unwrap();
-        assert_eq!(main["timeline"].as_array().unwrap().len(), 2);
+        assert_eq!(pushed["timeline"][3]["name"], "Other");
+        assert_eq!(git(&remote, &["rev-parse", "main"]).unwrap(), before, "main untouched");
         assert!(!trees.join(p.branch.replace('/', "-")).exists());
     }
 }

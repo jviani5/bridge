@@ -56,8 +56,9 @@ export function projectContext(graph: Graph, question: string, entries: MemoryEn
 /** Stay below the runner's UTF-8 byte limit. Add whole context blocks in priority order. */
 export function buildMemoryInstruction(idea: string, context: string[], recent: string[]) {
   const latest = `Latest user message:\n${idea}`
-  const budget = 12_000
-  if (bytes(latest) > budget) throw new Error('Shorten this message or split it into two before sending.')
+  // The message itself can be long (a pasted log or file); the memory around it gets its own 12 KB.
+  if (bytes(latest) > 180_000) throw new Error('This message is too long to send. Put the long part in a file in the project and point the AI to it.')
+  const budget = bytes(latest) + 12_000
   const blocks: string[] = []
   let used = bytes(latest)
   for (const block of [...context, ...recent]) {

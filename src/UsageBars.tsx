@@ -28,8 +28,25 @@ export function UsageBars() {
   useEffect(() => {
     void load()
     const stop = listen('usage-changed', () => void load())
+    // Every prompt refreshes the bars, and so does coming back to Bridge (checking Claude after 15 minutes) the bars. Claude's own numbers only arrive with a
+    // message, so when they're more than a few minutes old a tiny check runs, at most once every 3 minutes.
+    let lastCheck = 0
+    const refresh = async (maxAge: number) => {
+      const fresh = await invoke<AgentUsage[]>('agent_usage').catch(() => [] as AgentUsage[])
+      setUsage(fresh)
+      const claude = fresh.find(u => u.agent === 'claude')
+      if (claude && Date.now() / 1000 - claude.at > maxAge && Date.now() - lastCheck > 180_000) {
+        lastCheck = Date.now()
+        void invoke('agent_usage_check').then(() => load()).catch(() => undefined)
+      }
+    }
+    const prompted = () => void refresh(180)
+    window.addEventListener('bridge:prompted', prompted)
+    const exited = listen('agent-exit', () => void load())
+    const focused = () => { if (document.visibilityState === 'visible') void refresh(900) }
+    window.addEventListener('focus', focused)
     const timer = setInterval(() => { tick(t => t + 1); void load() }, 60_000)
-    return () => { clearInterval(timer); void stop.then(off => off()) }
+    return () => { clearInterval(timer); void stop.then(off => off()); void exited.then(off => off()); window.removeEventListener('bridge:prompted', prompted); window.removeEventListener('focus', focused) }
   }, [])
   async function check() {
     setChecking(true); setError(undefined)

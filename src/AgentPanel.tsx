@@ -105,7 +105,9 @@ export async function startRun({ workspace, node, agent, project, branch, instru
   version++
   listeners.forEach(listener => listener())
   try {
-    const worktree = await invoke<string>('agent_run', { allow: allow ?? null, grant: grant ?? null, run: id, agent, workspace, node: node.id, project, branch, instruction, base: base || null, context: context || null, model: model ?? modelFor(node), historyIndex: historyIndex ?? null, draft: draft ?? false })
+    const worktree = await invoke<string>('agent_run', { allow: allow ?? null, grant: grant ?? null, run: id, agent, workspace, node: node.id, project, branch, instruction, base: base || null, context: context || null, model: model ?? modelFor(node), historyIndex: historyIndex ?? null, draft: draft ?? false,
+      // Images pasted into the message are named in it as .bridge/attachments/<name>; the run copies them in.
+      images: [...new Set([...(/Latest user message:\n([\s\S]*)$/.exec(instruction)?.[1] ?? instruction).matchAll(/\.bridge\/attachments\/([0-9a-f]{16}\.(?:png|jpe?g|gif|webp))/g)].map(m => m[1]))] })
     update(key, r => ({ ...r, worktree, status: r.running ? 'Working…' : r.status }))
   } catch (e) {
     update(key, r => ({ ...r, running: false, finishedAt: Date.now(), status: String(e) }))
@@ -151,15 +153,20 @@ function wire() {
       && !(programsIn(command).length > 0 && programsIn(command).every(program => approvedPrograms.includes(program))))
     // When Codex's config already allows the internet, a failed download was the site, not the sandbox.
     const sandboxBlock = ended?.blocked && !(ended.agent === 'codex' && codexNetwork && /internet/.test(ended.blocked))
-    if (ended && scope && (stillRefused.length || (sandboxBlock && !ended.allowed?.length))) {
+    // A run you stopped yourself doesn't come back asking to retry what it was refused.
+    const stoppedByYou = /^Stopped\.?$/.test(String(payload.message ?? '').trim())
+    // A run that finished anyway found another way: only programs worth allowing for next time still ask, and nothing re-runs.
+    const exitedCleanly = payload.code === 0
+    const asking = exitedCleanly ? stillRefused.filter(command => programsIn(command).length > 0) : stillRefused
+    if (ended && scope && !stoppedByYou && (asking.length || (sandboxBlock && !exitedCleanly && !ended.allowed?.length))) {
       const prompt = /Latest user message:\n([\s\S]*?)(?:\n\n|$)/.exec(ended.instruction ?? '')?.[1]?.trim() ?? ''
-      saveApprovals({ ...approvals, [scope]: { agent: ended.agent, refused: stillRefused, blocked: stillRefused.length || !sandboxBlock ? undefined : ended.blocked, prompt, at: Date.now() } })
+      saveApprovals({ ...approvals, [scope]: { agent: ended.agent, refused: asking, blocked: asking.length || !sandboxBlock ? undefined : ended.blocked, prompt, at: Date.now(), finished: exitedCleanly } })
     }
   })])
 }
 
 /** What an AI wasn't allowed to do in a run, waiting for your OK: Claude's refused commands, or another AI's sandbox note. */
-export type PendingApproval = { agent: string; refused: string[]; blocked?: string; prompt: string; at: number }
+export type PendingApproval = { agent: string; refused: string[]; blocked?: string; prompt: string; at: number; finished?: boolean }
 const approvalKey = 'bridge.pending-approvals.v1'
 let approvals: Record<string, PendingApproval> = {}
 try { approvals = JSON.parse(localStorage.getItem(approvalKey) ?? 'null') ?? {} } catch { /* none waiting */ }
@@ -185,12 +192,16 @@ export function allowAlways(workspace: string, rules: string[]) {
   } catch { /* this session only */ }
 }
 /** Shell words and programs Bridge already allows: never what a refusal is really about. */
-const routine = new Set(['for', 'while', 'do', 'done', 'if', 'then', 'else', 'fi', 'in', 'test', '[', 'echo', 'printf', 'ls', 'cat', 'head', 'tail', 'wc', 'mkdir', 'cd', 'pwd', 'true', 'false', 'export', 'set', 'which', 'command', 'type', 'git', 'python3', 'python', 'node', 'npm', 'npx', 'make'])
+const routine = new Set([':', 'seq', 'basename', 'dirname', 'sort', 'uniq', 'for', 'while', 'read', 'do', 'done', 'if', 'then', 'else', 'fi', 'in', 'test', '[', 'echo', 'printf', 'ls', 'cat', 'head', 'tail', 'wc', 'mkdir', 'cd', 'pwd', 'true', 'false', 'export', 'set', 'which', 'command', 'type', 'git', 'python3', 'python', 'node', 'npm', 'npx', 'make'])
 /**
  * The programs a refused command line runs, so approving names them rather than one exact line (the AI rarely
  * repeats a line word for word): "mkdir -p out && \"/Applications/Google Chrome.app/…/Google Chrome\" --headless" → that Chrome.
  */
-export function programsIn(command: string): string[] {
+/** A command without the text of its heredocs ("cat > a.svg <<'EOF' … EOF"): that text is file contents, not commands. */
+export const withoutHeredocs = (command: string) =>
+  command.replace(/(<<-?[ \t]*(['"]?)(\w+)\2)([^\n]*)\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$)/g, '$1$4')
+export function programsIn(full: string): string[] {
+  const command = withoutHeredocs(full)
   const found: string[] = []
   // Separators inside quotes are text, not pipes: grep -E "\.(jpg|webp)" is one command.
   const masked = command.replace(/"[^"]*"|'[^']*'/g, quoted => quoted[0] + '_'.repeat(quoted.length - 2) + quoted[0])
@@ -199,7 +210,10 @@ export function programsIn(command: string): string[] {
   for (const match of masked.matchAll(/;|&&|\|\||\||\n|\$\(|`/g)) { parts.push(command.slice(start, match.index)); start = match.index! + match[0].length }
   parts.push(command.slice(start))
   for (const part of parts) {
-    const words = part.trim().replace(/^(?:\w+=\S+\s+)+/, '')
+    // Shell keywords lead into the real command ("do wc -l $f" runs wc); a loop's list ("for f in a.txt b.txt") runs nothing.
+    // "f=page.html; ls -l $f" sets a variable first: that part runs nothing ("export X=1" and "local x" don't either).
+    const words = part.trim().replace(/^(?:(?:do|then|else|elif|if|while|until|time|!)\s+)+/, '').replace(/^(?:\w+=(?:"[^"]*"|'[^']*'|\S*)(?:\s+|$))+/, '')
+    if (!words || /^(?:for|select|case)\s/.test(words) || /^(?:export|local|readonly|declare|unset)\b/.test(words)) continue
     const program = (/^"([^"]+)"|^'([^']+)'|^(\S+)/.exec(words) ?? []).slice(1).find(Boolean)
     if (!program || routine.has(program) || routine.has(program.split('/').pop() ?? '') || /^[-$({]/.test(program)) continue
     if (!found.includes(program)) found.push(program)
@@ -405,6 +419,8 @@ function outcome(run: Run) {
   const took = seconds === undefined ? '' : seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min${seconds % 60 ? ` ${seconds % 60} s` : ''}`
   if (!run.succeeded) {
     const reason = run.status.replace(/^Exited with .*?\.\s*/, '').trim() || run.status
+    // Stopped with Esc or the stop button: your choice, not a failure. Anything sent next carries on from here.
+    if (/^Stopped\.?$/.test(reason)) return { ok: false, stopped: true, text: 'Stopped by you · send a message to carry on', detail: '', took }
     return { ok: false, text: /^Stopped/.test(run.status) ? 'Stopped' : 'Didn’t finish', detail: reason, took }
   }
   const notSent = /Not sent to GitHub: (.*?)(?:$| Saved to GitHub)/.exec(run.status)?.[1]
@@ -445,8 +461,8 @@ export function RunProgress({ graph, node, storageKey }: { graph: Graph; node: K
     {(run.running || justFinished) && run.startedAt
       ? <RunEstimate startedAt={run.startedAt} finishedAt={run.running ? undefined : run.finishedAt ?? Date.now()} who={who} agent={run.agent} kind={run.kind ?? 'change'}
         steps={steps.length} step={stepLabel(steps.at(-1))?.slice(0, 140)} stop={run.running ? stop : undefined} log={steps} />
-      : <div className={`run-done${done.ok ? '' : ' failed'}`}>
-        {done.ok ? <Check size={13} /> : <TriangleAlert size={13} />}
+      : <div className={`run-done${done.ok ? '' : 'stopped' in done ? ' stopped' : ' failed'}`}>
+        {done.ok ? <Check size={13} /> : 'stopped' in done ? <Square size={11} /> : <TriangleAlert size={13} />}
         <span>{done.text}{done.took && <span className="run-took"> · {done.took}</span>}</span>
         {run.lines.length > 0 && <button type="button" className="run-log-toggle" aria-expanded={log} onClick={() => setLog(v => !v)}>{log ? 'Hide details' : 'Details'}</button>}
       </div>}

@@ -1,7 +1,8 @@
-import { openUrl } from '@tauri-apps/plugin-opener'
 import { invoke } from '@tauri-apps/api/core'
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import Markdown, { defaultUrlTransform, type Components } from 'react-markdown'
+import { openUrl } from '@tauri-apps/plugin-opener'
+import { openInPane, paneDragType, paneHandlers } from './SidePane'
 
 export type VisualSource = { draft: string; path: string; name: string; html: boolean }
 const mimeByExtension: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', svg: 'image/svg+xml', gif: 'image/gif', webp: 'image/webp' }
@@ -22,7 +23,7 @@ function VisualActions({ draft, path, html, label }: { draft: string; path: stri
 
 function ChatImage({ workspace, draft, source, alt }: { workspace: string; draft: string; source?: string; alt: string }) {
   const { streaming } = useContext(DraftContext)
-  const [image, setImage] = useState<{ url: string; width: number; height: number; path: string }>()
+  const [image, setImage] = useState<{ url: string; paneUrl: string; width: number; height: number; path: string }>()
   const [unavailable, setUnavailable] = useState(false)
   useEffect(() => {
     setImage(undefined)
@@ -49,7 +50,8 @@ function ChatImage({ workspace, draft, source, alt }: { workspace: string; draft
           objectUrl = ''
           continue
         }
-        if (active) setImage({ url: objectUrl, width: decoded.naturalWidth, height: decoded.naturalHeight, path: candidate })
+        // A second address that outlives this message, for the panel (which may stay open after the chat moves on).
+        if (active) setImage({ url: objectUrl, paneUrl: URL.createObjectURL(new Blob([bytes], { type })), width: decoded.naturalWidth, height: decoded.naturalHeight, path: candidate })
         return
       }
       throw new Error('No static chart image is available')
@@ -63,26 +65,53 @@ function ChatImage({ workspace, draft, source, alt }: { workspace: string; draft
 
   if (!image || unavailable) return <span className="chat-visual chat-image-status">{alt ? `${alt} · ` : ''}{unavailable ? 'Image unavailable' : 'Loading image…'}</span>
   const file: VisualSource = { draft, path: image.path, html: false, name: image.path.split('/').at(-1) || 'Visual' }
-  return <span className="visual-output"><img className="chat-visual" src={image.url} width={image.width} height={image.height} alt={alt} onError={() => setUnavailable(true)}
-    draggable onDragStart={event => { event.dataTransfer.setData(visualDragType, JSON.stringify({ ...file, alt })); event.dataTransfer.effectAllowed = 'copy' }} />
+  const pane = { kind: 'image' as const, src: image.paneUrl, title: alt || file.name }
+  return <span className="visual-output"><img className="chat-visual clickable" src={image.url} width={image.width} height={image.height} alt={alt} onError={() => setUnavailable(true)}
+    title="Click to open beside the chat, or drag it to the right" onClick={() => openInPane(pane)}
+    draggable onDragStart={event => { event.dataTransfer.setData(visualDragType, JSON.stringify({ ...file, alt })); event.dataTransfer.setData(paneDragType, JSON.stringify(pane)); event.dataTransfer.effectAllowed = 'copy' }} />
     <VisualActions draft={draft} path={image.path} html={false} />
   </span>
 }
 
-/** An HTML visual (how a page looks) shown live in the chat, in a sandbox, with Open and Save under it. */
+/** Interactive pages already opened beside the chat on their own, so each opens by itself once. */
+const autoOpened = new Set<string>()
+
+/**
+ * An HTML visual (an interactive chart, or how a page looks): a card in the chat, and the page itself beside the
+ * chat, where there's room to use it. A page made by the reply you're watching opens there on its own when the
+ * run finishes, like Claude's artifacts; older ones open with a click.
+ */
 function HtmlVisual({ path, label }: { path: string; label?: string }) {
-  const { workspace, draft } = useContext(DraftContext)
-  const [url, setUrl] = useState<string>()
-  const [failed, setFailed] = useState(false)
+  const { workspace, draft, streaming, openVisual, saveVisual, suggestVersion } = useContext(DraftContext)
+  const [ready, setReady] = useState(false)
+  const [failed, setFailed] = useState('')
+  // Seen while the AI was still working: this is the reply you're watching, not one from earlier.
+  const live = useRef(Boolean(streaming))
+  if (streaming) live.current = true
   useEffect(() => {
     let active = true
-    void invoke<string>('draft_visual_preview', { workspace, draft, path }).then(next => { if (active) setUrl(next) }).catch(() => { if (active) setFailed(true) })
+    setFailed('')
+    // The file may not exist yet while the AI is still writing; it's checked again when the run finishes.
+    void invoke<string>('draft_visual_preview', { workspace, draft, path }).then(() => { if (active) setReady(true) })
+      .catch(error => { if (active && !streaming) setFailed(String(error)) })
     return () => { active = false }
-  }, [workspace, draft, path])
-  return <span className="visual-output">
-    {url ? <iframe className="chat-page" src={url} sandbox="allow-scripts" title={label || path.split('/').at(-1) || 'Page preview'} loading="lazy" />
-      : <span className="chat-visual chat-image-status">{failed ? 'Preview unavailable' : 'Loading preview…'}</span>}
-    <VisualActions draft={draft} path={path} html label={label} />
+  }, [workspace, draft, path, streaming])
+  const name = label || path.split('/').at(-1)?.replace(/\.html?$/i, '').replace(/[-_]+/g, ' ') || 'Interactive page'
+  const file: VisualSource = { draft, path, html: true, name: label || path.split('/').at(-1) || 'Visual' }
+  const key = `${workspace}:${draft}:${path}`
+  useEffect(() => {
+    if (!ready || streaming || !live.current || !openVisual || autoOpened.has(key)) return
+    autoOpened.add(key)
+    openVisual(file)
+  }, [ready, streaming, key])
+  if (failed) return <span className="chat-visual chat-image-status" title={failed}>{name} · couldn't show this page{/isn't|unavailable|not found|No such/i.test(failed) ? ': it isn\'t in this chat\'s folder anymore' : ''}</span>
+  return <span className="visual-card">
+    <button type="button" className="visual-card-open" disabled={!ready || !openVisual} onClick={() => { autoOpened.add(key); openVisual?.(file) }}
+      title={ready ? 'Open beside the chat' : 'Getting the page ready…'}>
+      <span className="visual-card-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3v18h18" /><path d="m7 14 4-4 4 4 5-6" /></svg></span>
+      <span className="visual-card-text"><strong>{name}</strong><small>{ready ? 'Interactive · opens beside the chat' : streaming ? 'Being made…' : 'Getting it ready…'}</small></span>
+    </button>
+    {ready && saveVisual && <button type="button" className="button subtle" title="Keep this chart with the project's findings" onClick={() => saveVisual(file, suggestVersion?.(file)?.id)}>Save as a finding</button>}
   </span>
 }
 
@@ -90,6 +119,9 @@ const DraftContext = createContext<{ workspace: string; draft: string; streaming
 const chartPath = /\.(?:png|jpe?g|gif|webp|svg|html?)$/i
 const localLink = (url: string) => url.startsWith('file:///') || (!/^[a-z][a-z0-9+.-]*:/i.test(url) && !url.startsWith('//'))
 function chartMarkup(text: string) {
+  // A link to an interactive page shows as a card on its own line, so the sentence around it doesn't wrap after it
+  // (". I didn't open it…"): the punctuation right after the link goes, and the rest starts a new paragraph.
+  text = text.replace(/(\[[^\]\n]+\]\((?![a-z][a-z0-9+.-]*:(?!\/\/\/))[^)\s]+\.html?\))[.,;:]?[ \t]*/gi, '\n\n$1\n\n')
   return text.replace(/\uE200visualize\uE202([^\uE201]*)\uE201/g, (_directive, value: string) => {
     try {
       const { path } = JSON.parse(value)
@@ -100,6 +132,28 @@ function chartMarkup(text: string) {
     } catch { /* Leave an understandable message for malformed chart references. */ }
     return '\n\nChart unavailable.\n\n'
   })
+}
+/** A project file named in a reply ("styles.css", "src/app.ts:42", "index.html#L13"): its path and line. */
+const knownTypes = 'html?|css|scss|js|mjs|cjs|jsx|ts|tsx|json|md|mdx|py|rs|go|swift|kt|java|rb|php|c|h|cpp|hpp|cs|sh|zsh|yml|yaml|toml|ini|txt|csv|sql|svg|png|jpe?g|gif|webp|xml|vue|svelte|lock|env\\.example'
+const part = '[\\p{L}\\p{N}_@.+ -]'
+const fileName = new RegExp(`^(?!https?:)(?:\\./)?(`
+  + `(?:${part}+/)*${part}*[\\p{L}\\p{N}_-]\\.(?:${knownTypes})` // styles.css, café résumé.txt
+  + `|(?:${part}+/)+${part}*[\\p{L}\\p{N}_-]\\.[A-Za-z][A-Za-z0-9]{0,9}` // data/blob.bin: any type, inside a folder
+  + `|(?:${part}+/)*(?:Dockerfile|Makefile|README|LICENSE))`
+  + `(?:(?::|#L)(\\d+)(?:-L?(\\d+)|:\\d+)?)?$`, 'u')
+export function projectFile(text: string): { path: string; line?: number; end?: number } | undefined {
+  const match = fileName.exec(text.trim())
+  if (!match) return undefined
+  const path = match[1]
+  if (path.split('/').some(piece => piece === '..' || piece !== piece.trim()) || path.startsWith('/')) return undefined
+  // Spaces only in a path that starts in a folder ("notes/my notes.md"), not in a command ("cat notes.md").
+  if (path.includes(' ') && !path.split(' ')[0].includes('/')) return undefined
+  return { path, line: match[2] ? Number(match[2]) : undefined, end: match[3] ? Number(match[3]) : undefined }
+}
+/** Bare web addresses in a reply become links (outside code). */
+function autolink(text: string) {
+  return text.split(/(```[\s\S]*?```|`[^`\n]*`)/).map((part, i) => i % 2 ? part
+    : part.replace(/(^|[\s(])(https?:\/\/[^\s<>()`\]]+[^\s<>()`\].,;:!?'"])/g, (_m, lead: string, url: string) => `${lead}<${url}>`)).join('')
 }
 const markdownComponents: Components = {
   a: function DraftLink({ href, children }) {
@@ -113,10 +167,30 @@ const markdownComponents: Components = {
     if (href && localLink(href) && chartPath.test(href)) {
       return <ChatImage workspace={workspace} draft={draft} source={href} alt={typeof children === 'string' ? children : 'Chart'} />
     }
+    if (href && /^mailto:/i.test(href)) return <a href={href} className="text-link" title={href.slice(7)} onClick={event => { event.preventDefault(); void openUrl(href).catch(() => undefined) }}>{children}</a>
     if (href && /^https?:\/\//i.test(href)) {
-      return <a href={href} onClick={event => { event.preventDefault(); void openUrl(href).catch(() => {}) }}>{children}</a>
+      return <a href={href} className="pane-link" title={`${href}\nClick to open beside the chat · ⌘-click for your browser · or drag it to the right`} {...paneHandlers({ kind: 'web', url: href })}>{children}</a>
     }
+    // A link to a file in the project ("[the footer](index.html#L13)") opens it beside the chat.
+    const file = href && localLink(href) ? projectFile(decodeURIComponent(href.replace(/^file:\/\//, ''))) : undefined
+    if (file && draft) return <a href={href} className="pane-link" title={`${file.path} · click to open beside the chat`} {...paneHandlers({ kind: 'file', workspace, draft, ...file })}>{children}</a>
     return <span>{children}</span>
+  },
+  pre: function CodeBlock({ children, node }) {
+    const [copied, setCopied] = useState(false)
+    const code = node?.children?.[0] && 'children' in node.children[0] ? node.children[0].children.map(c => 'value' in c ? c.value : '').join('') : ''
+    return <div className="code-block"><pre>{children}</pre>
+      {code && <button type="button" className="button subtle code-copy" onClick={() => void navigator.clipboard.writeText(code.replace(/\n$/, '')).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500) }).catch(() => undefined)}>{copied ? 'Copied' : 'Copy'}</button>}
+    </div>
+  },
+  // `index.html:13` in a reply is a file in the project: it opens beside the chat, at that line.
+  code: function InlineCode({ children, className }) {
+    const { workspace, draft } = useContext(DraftContext)
+    const text = typeof children === 'string' ? children : Array.isArray(children) && children.every(c => typeof c === 'string') ? children.join('') : ''
+    if (!className && text && /^https?:\/\/\S+$/i.test(text)) return <code className="pane-link" title="Open beside the chat" {...paneHandlers({ kind: 'web', url: text })}>{text}</code>
+    const file = !className && text ? projectFile(text) : undefined
+    if (file && draft && workspace) return <code className="pane-link" title={`Open ${file.path}${file.line ? ` at line ${file.line}` : ''} beside the chat`} {...paneHandlers({ kind: 'file', workspace, draft, ...file })}>{text}</code>
+    return <code className={className}>{children}</code>
   },
   img: function DraftImage({ src, alt }) {
     const { workspace, draft } = useContext(DraftContext)
@@ -199,7 +273,7 @@ export const ChatReply = memo(function ChatReply({ workspace, draft, text, strea
   return <DraftContext.Provider value={context}>
     <div className="markdown">
       {splitTables(chartMarkup(rest)).map((piece, i) => 'text' in piece
-        ? <Markdown key={i} skipHtml urlTransform={chatUrlTransform} components={markdownComponents}>{piece.text}</Markdown>
+        ? <Markdown key={i} skipHtml urlTransform={chatUrlTransform} components={markdownComponents}>{autolink(piece.text)}</Markdown>
         : <div key={i} className="reply-table-wrap"><table className="reply-table">
           <thead><tr>{piece.head.map((h, c) => <th key={c} style={{ textAlign: piece.align[c] ?? (piece.rows.every(row => /^[-~$+]?[\d.,]+\s?\S{0,4}$/.test(row[c] ?? '')) ? 'right' : 'left') }}>{inline(h)}</th>)}</tr></thead>
           <tbody>{piece.rows.map((row, r) => <tr key={r}>{piece.head.map((_, c) => <td key={c} style={{ textAlign: piece.align[c] ?? (piece.rows.every(row => /^[-~$+]?[\d.,]+\s?\S{0,4}$/.test(row[c] ?? '')) ? 'right' : 'left') }}>{inline(row[c] ?? '')}</td>)}</tr>)}</tbody>

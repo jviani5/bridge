@@ -4,6 +4,7 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use thoughtweb::{Attachment, Graph, Store, Workspace};
 mod agents;
+mod pane;
 mod history;
 mod local;
 mod memory;
@@ -175,7 +176,7 @@ fn main() {
             local::local_set_models,
             local::local_start,
             local::local_pull,
-            local::local_answer,
+            local::local_answer, local::local_priority,
             local::local_project_map,
             local::local_unstick,
             local::local_open_questions, local::local_try_asking,
@@ -197,6 +198,7 @@ fn main() {
             memory::memory_write,
             memory::memory_read,
             project::project_changes,
+            project::project_diff,
             project::project_remote,
             project::project_history,
             history::history_propose,
@@ -206,6 +208,13 @@ fn main() {
             agents::agent_scan,
             agents::agent_login,
             agents::agent_run,
+            agents::save_pasted_image,
+            agents::pasted_image,
+            pane::pane_web_open,
+            pane::pane_web_bounds,
+            pane::pane_web_url, pane::pane_web_reload, pane::pane_web_back,
+            pane::pane_web_close,
+            pane::draft_file,
             agents::draft_image,
             agents::agent_stop,
             agents::revert_to,

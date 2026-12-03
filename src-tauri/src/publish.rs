@@ -15,7 +15,7 @@ fn check_branch(branch: &str) -> Result<(), String> {
     if branch.starts_with("draft/") && branch.len() < 80 && branch.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_')) { Ok(()) }
     else { Err("Only chat branches can be pushed from here.".into()) }
 }
-fn main_branch(dir: &Path) -> String {
+pub(crate) fn main_branch(dir: &Path) -> String {
     git(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).ok()
         .map(|r| r.trim().trim_start_matches("origin/").to_string()).filter(|r| !r.is_empty()).unwrap_or_else(|| "main".into())
 }
@@ -86,17 +86,20 @@ pub(crate) fn promote(dir: &Path, local: &str, label: &str) -> Result<Promotion,
     Ok(Promotion::Complete { message: format!("Added to {main} on GitHub.") })
 }
 
-/// After a chat's work is backed up: put it in main too, unless the project asks first (a code-only project keeps a person
-/// in the loop, and a main with GitHub workflows may deploy), then bring the project folder's main up to date when
-/// it's checked out there with nothing uncommitted. Conflicts leave main as it was; the chat offers it by hand.
+/// After a chat's work is backed up: put it in main too, then bring the project folder's main up to date when it's
+/// checked out there with nothing uncommitted. Only a main with GitHub workflows asks first, since a push there may
+/// deploy. Code-only projects go in too: `check_github_upload` still keeps their data off GitHub. Conflicts leave main
+/// as it was; the chat offers it by hand.
+/// Whether main may take work without asking: not when it has GitHub workflows, since a push there may deploy.
+pub(crate) fn main_deploys(dir: &Path, main: &str) -> bool {
+    !git(dir, &["ls-tree", "--name-only", &format!("refs/remotes/origin/{main}"), ".github/workflows/"]).unwrap_or_default().trim().is_empty()
+}
+
 pub(crate) fn auto_main(dir: &Path, tip: &str, label: &str) -> Result<String, String> {
-    if crate::agents::code_only_project(dir) { return Ok("asks first".into()) }
     let main = main_branch(dir);
     with_github(dir, &["fetch", "-q", "origin", &format!("refs/heads/{main}:refs/remotes/origin/{main}")])?;
     let remote_main = format!("refs/remotes/origin/{main}");
-    if !git(dir, &["ls-tree", "--name-only", &remote_main, ".github/workflows/"]).unwrap_or_default().trim().is_empty() {
-        return Ok("asks first: main has GitHub workflows".into())
-    }
+    if main_deploys(dir, &main) { return Ok("asks first: main has GitHub workflows".into()) }
     let outcome = match promote(dir, tip, label)? {
         Promotion::Conflict { .. } => return Ok("conflict".into()),
         Promotion::Complete { message } => message,
@@ -106,9 +109,8 @@ pub(crate) fn auto_main(dir: &Path, tip: &str, label: &str) -> Result<String, St
 }
 
 /// A project that isn't on GitHub: a chat's work goes straight into the local main when it builds on it, so the
-/// project folder shows every change. Code-only projects ask first; a main that moved on is left for the chat to offer.
+/// project folder shows every change. A main that moved on is left for the chat to offer.
 pub(crate) fn local_main(dir: &Path, tip: &str) -> Result<(), String> {
-    if crate::agents::code_only_project(dir) { return Ok(()) }
     let main = main_branch(dir);
     let main_ref = format!("refs/heads/{main}");
     if !ancestor(dir, &main_ref, tip) { return Err("Main has moved on".into()) }
@@ -187,6 +189,19 @@ mod auto_main_tests {
         assert!(outcome.contains("Added to main"), "{outcome}");
         assert_eq!(git(&origin, &["rev-parse", "main"]).unwrap(), tip, "GitHub's main has the work");
         assert_eq!(std::fs::read_to_string(dir.join("planner.py")).unwrap(), "b\n", "the project folder followed");
+    }
+
+    #[test]
+    fn a_code_only_projects_work_goes_into_main_too() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, origin) = repo_with_origin(root.path());
+        git(&dir, &["config", "bridge.codeOnly", "true"]).unwrap();
+        git(&dir, &["checkout", "-q", "-b", "draft/1"]).unwrap();
+        std::fs::write(dir.join("planner.py"), "b\n").unwrap();
+        git(&dir, &["commit", "-qam", "change"]).unwrap();
+        let tip = git(&dir, &["rev-parse", "HEAD"]).unwrap();
+        assert!(super::auto_main(&dir, &tip, "change").unwrap().contains("Added to main"));
+        assert_eq!(git(&origin, &["rev-parse", "main"]).unwrap(), tip);
     }
 
     #[test]
