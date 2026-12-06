@@ -105,7 +105,7 @@ export function VersionBuckets({ workspace, project, versions, records, move, op
   /** What the version does, from the local model; its own label until that arrives. */
   const nameOf = (version: HistoryVersion) => aiVersionName(project, version.title, version.about ?? version.summary) ?? version.title
   const filed = (id: string) => records.filter(record => evidenceVersion(record, versions) === id)
-  const openRecord = (record: ProgressRecord) => open(record.visual ? `visual:${record.id}` : record.source ?? `replay:${record.id}`)
+  const openRecord = (record: ProgressRecord) => open(record.visual ? `visual:${record.id}` : record.source ?? record.id)
 
   // New evidence files itself where it most likely belongs; only what has no likely home stays unfiled.
   useEffect(() => {

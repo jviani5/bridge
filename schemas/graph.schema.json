@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ThoughtWeb workspace graph",
+  "title": "Bridge workspace graph",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -245,7 +245,7 @@
           },
           "index_files": { "type": "boolean" },
           "share_chat_context": { "type": "boolean" },
-          "local_replay": { "type": "boolean" }
+          "local_replay": { "type": "boolean", "description": "No longer used; accepted so older files still load." }
         },
         "required": [
           "id",

@@ -20,7 +20,7 @@ fn git_ready() -> bool {
 pub async fn setup_check() -> Readiness {
     tauri::async_runtime::spawn_blocking(|| Readiness {
         git: git_ready(),
-        tools: [("claude", "Claude Code"), ("codex", "Codex"), ("gemini", "Gemini CLI"), ("copilot", "GitHub Copilot")].iter()
+        tools: [("claude", "Claude Code"), ("codex", "Codex"), ("copilot", "GitHub Copilot"), ("antigravity", "Antigravity CLI")].iter()
             .filter(|(id, _)| crate::agents::locate(id).is_some()).map(|(_, name)| name.to_string()).collect(),
     }).await.unwrap_or(Readiness { git: true, tools: vec!["unknown".into()] })
 }

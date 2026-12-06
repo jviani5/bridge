@@ -37,7 +37,7 @@ struct Exit {
     message: String,
 }
 
-const AGENTS: [(&str, &str, &str); 5] = [("claude", "Claude Code", "claude"), ("codex", "Codex", "codex"), ("cursor", "Cursor", "cursor-agent"), ("gemini", "Gemini CLI", "gemini"), ("copilot", "GitHub Copilot", "copilot")];
+const AGENTS: [(&str, &str, &str); 5] = [("claude", "Claude Code", "claude"), ("codex", "Codex", "codex"), ("cursor", "Cursor", "cursor-agent"), ("copilot", "GitHub Copilot", "copilot"), ("antigravity", "Antigravity CLI", "agy")];
 
 /// GUI apps on macOS do not inherit the login shell PATH, so search common install folders too.
 fn search_path() -> Vec<PathBuf> {
@@ -45,7 +45,7 @@ fn search_path() -> Vec<PathBuf> {
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
     if let Some(home) = dirs::home_dir() {
-        for d in [".local/bin", ".local/share/mise/shims", ".asdf/shims", ".claude/local", ".npm-global/bin",
+        for d in [".local/bin", "google-cloud-sdk/bin", ".local/share/mise/shims", ".asdf/shims", ".claude/local", ".npm-global/bin",
             ".bun/bin", ".cargo/bin", ".volta/bin", ".fnm/aliases/default/bin",
             "Library/Application Support/fnm/aliases/default/bin"] {
             dirs.push(home.join(d));
@@ -363,18 +363,18 @@ pub fn brief(instruction: &str, workspace: &str, node: &str, branch: &str, cli: 
         .map(|c| format!("- This work builds on node `{c}`. Read it for the direction and what came before.\n"))
         .unwrap_or_default();
     format!(
-        "You are working inside a ThoughtWeb run. ThoughtWeb records a visual history of product proposals and decisions.\n\
+        "You are working inside a Bridge run. Bridge records a visual history of product proposals and decisions.\n\
 \n\
 Task from the user:\n{instruction}\n\
 \n\
 Context:\n\
 - Your working directory is a Git worktree on branch `{branch}`. Only change files inside it.\n\
-- The ThoughtWeb node for this work is `{node}` in workspace `{workspace}`. Read it first: `{cli} read --workspace {workspace}`.\n\
+- The Bridge node for this work is `{node}` in workspace `{workspace}`. Read it first: `{cli} read --workspace {workspace}`.\n\
 {context}\
 - Versions are compared by what they do, not by reading code. Unless the project is a website (static files starting at index.html), record how this version runs:\n\
-  1. Write `.thoughtweb/run.json` like {{\"setup\": {{\"Setting name\": \"value\"}}, \"runs\": [{{\"name\": \"Sample input\", \"command\": \"python3 app.py sample.csv\"}}]}}. `setup` lists the settings, parameters, and assumptions this version uses, as short name-value pairs, so you can see what differs between versions. `runs` lists one to three commands that show the software working on sample input, run from the repository root, without network access or secrets (runs started from ThoughtWeb have networking blocked), each finishing in under a minute; for longer jobs such as backtests, add `\"limit\": <seconds>` (up to 1800). Have the program print each measured result on its own line as `METRIC Name=value;unit;higher` (or `;lower`), reusing metric names earlier versions use, so ThoughtWeb can compare versions by their numbers.\n\
+  1. Write `.thoughtweb/run.json` like {{\"setup\": {{\"Setting name\": \"value\"}}, \"runs\": [{{\"name\": \"Sample input\", \"command\": \"python3 app.py sample.csv\"}}]}}. `setup` lists the settings, parameters, and assumptions this version uses, as short name-value pairs, so you can see what differs between versions. `runs` lists one to three commands that show the software working on sample input, run from the repository root, without network access or secrets (runs started from Bridge have networking blocked), each finishing in under a minute; for longer jobs such as backtests, add `\"limit\": <seconds>` (up to 1800). Have the program print each measured result on its own line as `METRIC Name=value;unit;higher` (or `;lower`), reusing metric names earlier versions use, so Bridge can compare versions by their numbers.\n\
   2. Run each command and save exactly what it printed to `.thoughtweb/output/<run name>.txt`.\n\
-  3. Commit both. ThoughtWeb shows the setup and these outputs as the version's preview, side by side with the other proposals.\n\
+  3. Commit both. Bridge shows the setup and these outputs as the version's preview, side by side with the other proposals.\n\
   Use plain, general setting names another version of this project would also use, and list every setting that shapes the result. If the version you start from, or the task, names runs or settings, keep those exact names and inputs so versions line up side by side.\n\
   Keep a short README.md as well.\n\
 {research}\
@@ -396,6 +396,17 @@ Do not edit other nodes, push, or touch files outside the worktree."
 #[derive(Default, Clone)]
 pub(crate) struct Approval { pub allow: Vec<String>, pub grant: Option<String> }
 
+/// What the chat brief says about the cloud. Any AI may ask for read-only Google Cloud Storage downloads, which Bridge
+/// turns into an approval card; once you approve, that one run may download, and nothing else in the cloud.
+/// Claude is held to that by its command rules; the others by the brief, running once without their sandbox.
+pub(crate) const NEEDS_CLOUD: &str = "BRIDGE_NEEDS_CLOUD";
+fn cloud_rule(_agent: &str, approval: &Approval) -> String {
+    match approval.grant.as_deref() {
+        Some("cloud") => "Do not access credentials, brokerage services, or private account data. For this message the user approved read-only downloads from Google Cloud Storage: you may run gcloud storage ls, gcloud storage cat gs://…, and gcloud storage cp gs://… into a folder inside this worktree, as plain separate commands. Never upload, delete, move or change anything in the cloud, never copy between buckets, and run no other gcloud command. Leave downloaded files untracked.".into(),
+        _ => format!("Do not access credentials, brokerage or cloud services, or private account data. If the task needs files from Google Cloud Storage, do not run gcloud: list the exact read-only gcloud storage ls/cp commands it needs (copying into a folder inside this worktree), then end your reply with a line containing only {NEEDS_CLOUD}. Bridge then asks the user to approve downloads and runs the message again."),
+    }
+}
+
 fn approved_rules(allow: &[String]) -> Vec<String> {
     allow.iter().map(|a| a.trim()).filter(|a| !a.is_empty() && a.len() <= 400 && !a.contains('\n') && !a.contains(')'))
         .map(|a| format!("Bash({a})")).collect()
@@ -405,14 +416,14 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
     let mut c = Command::new(binary);
     // Claude takes an alias (opus, sonnet…) or a full model id from its catalog; anything else is ignored.
     let model_name = |m: &&str| !m.is_empty() && m.len() <= 64 && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) && !m.starts_with('-');
-    if matches!(agent, "claude" | "gemini" | "copilot") {
+    if matches!(agent, "claude" | "copilot" | "antigravity") {
         if let Some(m) = model.filter(model_name) { c.args(["--model", m]); }
     }
     match agent {
         "claude" => {
             c.args(["-p", prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "acceptEdits"]);
             // The agent works in its own worktree. It may edit files, use git to commit, run and test
-            // what it builds with common toolchains, and use the exact ThoughtWeb command the brief names.
+            // what it builds with common toolchains, and use the exact Bridge command the brief names.
             c.arg("--allowedTools").args([
                 "Read", "Edit", "Write", "Glob", "Grep",
                 "Bash(git status:*)", "Bash(git diff:*)", "Bash(git add:*)", "Bash(git commit:*)",
@@ -425,7 +436,7 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
                 "Bash(python3:*)", "Bash(python:*)", "Bash(pytest:*)", "Bash(node:*)", "Bash(npm test:*)", "Bash(npm run:*)",
                 "Bash(npm install:*)", "Bash(npx:*)", "Bash(cargo build:*)", "Bash(cargo test:*)", "Bash(cargo run:*)",
                 "Bash(go build:*)", "Bash(go test:*)", "Bash(go run:*)", "Bash(swift build:*)", "Bash(swift test:*)", "Bash(make:*)",
-                "Bash(thoughtweb:*)",
+                "Bash(thoughtweb:*)", "Bash(bridge:*)",
             ]);
             if let Some(data) = data {
                 c.arg("--allowedTools").arg(format!("Bash({}:*)", cli()));
@@ -434,10 +445,14 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
             // Commands you approved after an earlier run was refused them.
             let rules = approved_rules(&approval.allow);
             if !rules.is_empty() { c.arg("--allowedTools").args(rules); }
+            // Approved Google Cloud downloads: listing and reading, and copies whose source is in the cloud.
+            if approval.grant.as_deref() == Some("cloud") {
+                c.arg("--allowedTools").args(["Bash(gcloud storage ls:*)", "Bash(gcloud storage cat gs://:*)", "Bash(gcloud storage cp gs://:*)"]);
+            }
         }
         "cursor" => {
             c.args(["-p", "--output-format", "stream-json"]);
-            if approval.grant.as_deref() == Some("full") { c.arg("--force"); }
+            if matches!(approval.grant.as_deref(), Some("full" | "cloud")) { c.arg("--force"); }
             c.arg(prompt);
         }
         "copilot" => {
@@ -445,7 +460,7 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
             c.args(["-p", prompt, "-s", "--no-ask-user", "--no-auto-update"]);
             c.args(["--allow-tool", "read", "--allow-tool", "write"]);
             for program in ["git", "ls", "cat", "head", "tail", "wc", "mkdir", "grep", "rg", "du", "sort", "uniq", "diff", "file",
-                "python3", "python", "pytest", "node", "npm test", "npm run", "npm install", "npx", "cargo", "go", "swift", "make", "thoughtweb"] {
+                "python3", "python", "pytest", "node", "npm test", "npm run", "npm install", "npx", "cargo", "go", "swift", "make", "thoughtweb", "bridge"] {
                 c.args(["--allow-tool", &format!("shell({program}:*)")]);
             }
             c.args(["--deny-tool", "shell(git push)"]);
@@ -453,16 +468,43 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
             for rule in approved_rules(&approval.allow) {
                 if let Some(inner) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) { c.args(["--allow-tool", &format!("shell({inner})")]); }
             }
-            match approval.grant.as_deref() { Some("full") => { c.arg("--allow-all"); } Some("network") => { c.arg("--allow-all-urls"); } _ => {} }
+            match approval.grant.as_deref() {
+                Some("full") => { c.arg("--allow-all"); }
+                Some("network") => { c.arg("--allow-all-urls"); }
+                Some("cloud") => { for rule in ["shell(gcloud storage ls:*)", "shell(gcloud storage cat:*)", "shell(gcloud storage cp:*)"] { c.args(["--allow-tool", rule]); } }
+                _ => {}
+            }
             if let Some(data) = data { c.arg("--add-dir").arg(data); }
             c.arg("--add-dir").arg(git_dir);
         }
-        "gemini" => {
-            let mode = if approval.grant.as_deref() == Some("full") { "yolo" } else { "auto_edit" };
-            c.args(["--output-format", "stream-json", "--approval-mode", mode, "--sandbox", "--prompt", prompt]);
+        // Google's Antigravity CLI, which replaced Gemini CLI for personal Google accounts. It has no folder flag,
+        // so it works in the process's own folder (the worktree). Headless, it ignores --mode and refuses every
+        // edit it has no allow rule for, so this run's settings allow writing in the worktree, the commit folder
+        // and the data folder, plus the commands you approved. Its commands run in its own sandbox.
+        "antigravity" => {
+            c.args(["-p", prompt, "--output-format", "stream-json"]);
+            // Approved cloud downloads need gcloud outside its sandbox (your sign-in, the network), so that run asks nothing.
+            if matches!(approval.grant.as_deref(), Some("full" | "cloud")) {
+                c.arg("--dangerously-skip-permissions");
+            } else {
+                let mut allow: Vec<String> = Vec::new();
+                for dir in [Some(worktree), Some(git_dir), data].into_iter().flatten() {
+                    allow.push(format!("write_file({})", dir.display()));
+                    if let Ok(real) = dir.canonicalize() { if real != dir { allow.push(format!("write_file({})", real.display())); } }
+                }
+                for rule in approved_rules(&approval.allow) {
+                    if let Some(inner) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) {
+                        allow.push(format!("command({})", inner.trim_end_matches(":*").trim_end_matches('*').trim()));
+                    }
+                }
+                c.arg("--settings").arg(serde_json::json!({ "permissions": { "allow": allow } }).to_string());
+            }
+            if let Some(data) = data { c.arg("--add-dir").arg(data); }
+            c.arg("--add-dir").arg(git_dir);
         }
         _ => {
-            let full = approval.grant.as_deref() == Some("full");
+            // gcloud needs your sign-in folder and the network, which Codex's sandbox keeps out; approved downloads run without it.
+            let full = matches!(approval.grant.as_deref(), Some("full" | "cloud"));
             c.args(["exec", "--json", "--sandbox", if full { "danger-full-access" } else { "workspace-write" }, "--skip-git-repo-check"]);
             if approval.grant.as_deref() == Some("network") { c.args(["-c", "sandbox_workspace_write.network_access=true"]); }
             if let Some(model) = model {
@@ -478,9 +520,12 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
     let path = std::env::join_paths(search_path()).unwrap_or_default();
     // Agents and the scripts they run don't need other services' credentials: drop them from the
     // environment and point cloud tools at an empty config. The agents' own sign-in is kept.
+    // Approved Google Cloud downloads keep your gcloud sign-in; every other run gets an empty cloud config.
+    let cloud = approval.grant.as_deref() == Some("cloud");
     for (key, _) in std::env::vars() {
         let upper = key.to_uppercase();
-        let own = ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "CURSOR_"].iter().any(|p| upper.starts_with(p)) || (agent == "gemini" && upper == "GEMINI_API_KEY")
+        if cloud && (upper.starts_with("CLOUDSDK_") || upper.starts_with("GCLOUD") || upper == "GOOGLE_APPLICATION_CREDENTIALS" || upper == "GOOGLE_CLOUD_PROJECT") { continue }
+        let own = ["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "CURSOR_"].iter().any(|p| upper.starts_with(p)) || (agent == "antigravity" && upper == "GEMINI_API_KEY")
             || (agent == "copilot" && (upper.starts_with("COPILOT_") || upper == "GH_TOKEN" || upper == "GITHUB_TOKEN"));
         let secret = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "CREDENTIAL", "WEBULL", "SCHWAB", "IBKR", "BROKER"].iter().any(|w| upper.contains(w))
             || upper.starts_with("AWS_") || upper.starts_with("GOOGLE_") || upper.starts_with("GCLOUD") || upper.starts_with("CLOUDSDK_");
@@ -488,9 +533,11 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
             c.env_remove(&key);
         }
     }
-    let empty = std::env::temp_dir().join("thoughtweb-no-cloud-config");
-    let _ = std::fs::create_dir_all(&empty);
-    c.env("CLOUDSDK_CONFIG", &empty).env("GOOGLE_APPLICATION_CREDENTIALS", empty.join("none.json"));
+    if !cloud {
+        let empty = std::env::temp_dir().join("thoughtweb-no-cloud-config");
+        let _ = std::fs::create_dir_all(&empty);
+        c.env("CLOUDSDK_CONFIG", &empty).env("GOOGLE_APPLICATION_CREDENTIALS", empty.join("none.json"));
+    }
     if let Some(data) = data { c.env("THOUGHTWEB_DATA_DIR", data); } else { c.env_remove("THOUGHTWEB_DATA_DIR"); }
     c.current_dir(worktree)
         .env("PATH", path)
@@ -500,11 +547,11 @@ fn command(agent: &str, binary: &Path, prompt: &str, worktree: &Path, data: Opti
     c
 }
 
-/// One AI coding tool ThoughtWeb knows how to recognize on a Mac.
+/// One AI coding tool Bridge knows how to recognize on a Mac.
 struct Tool {
     id: &'static str,
     name: &'static str,
-    /// ThoughtWeb can start this tool's command-line agent for a node.
+    /// Bridge can start this tool's command-line agent for a node.
     runnable: bool,
     /// Command-line agents, looked up on PATH and the usual install folders.
     binaries: &'static [&'static str],
@@ -523,14 +570,15 @@ const TOOLS: &[Tool] = &[
         get_agent: "Install the Codex CLI: npm install -g @openai/codex" },
     Tool { id: "cursor", name: "Cursor", runnable: true, binaries: &["cursor-agent"], apps: &["Cursor.app"], extensions: &[],
         get_agent: "The Cursor app is installed, but its command-line agent isn't. Install it in Terminal: curl https://cursor.com/install -fsS | bash" },
-    Tool { id: "gemini", name: "Gemini CLI", runnable: true, binaries: &["gemini"], apps: &["Gemini.app", "Google Gemini.app"], extensions: &["google.geminicodeassist"], get_agent: "Install Gemini CLI and sign in by running gemini in Terminal." },
+    Tool { id: "gemini", name: "Gemini CLI", runnable: false, binaries: &["gemini"], apps: &["Gemini.app", "Google Gemini.app"], extensions: &["google.geminicodeassist"], get_agent: "" },
     Tool { id: "copilot", name: "GitHub Copilot", runnable: true, binaries: &["copilot"], apps: &[], extensions: &["github.copilot", "github.copilot-chat"],
         get_agent: "Copilot in VS Code is installed, but its command-line agent isn't. Install it in Terminal: npm install -g @github/copilot, then run copilot once to sign in." },
     Tool { id: "opencode", name: "opencode", runnable: false, binaries: &["opencode"], apps: &[], extensions: &[], get_agent: "" },
     Tool { id: "aider", name: "Aider", runnable: false, binaries: &["aider"], apps: &[], extensions: &[], get_agent: "" },
     Tool { id: "goose", name: "Goose", runnable: false, binaries: &["goose"], apps: &["Goose.app"], extensions: &[], get_agent: "" },
     Tool { id: "amp", name: "Amp", runnable: false, binaries: &["amp"], apps: &[], extensions: &["sourcegraph.amp"], get_agent: "" },
-    Tool { id: "qwen", name: "Qwen Code", runnable: false, binaries: &["qwen"], apps: &[], extensions: &[], get_agent: "" },
+    Tool { id: "antigravity", name: "Antigravity CLI", runnable: true, binaries: &["agy"], apps: &["Antigravity.app"], extensions: &[],
+        get_agent: "Install Antigravity CLI in Terminal: curl -fsSL https://antigravity.google/cli/install.sh | bash, then run agy once and sign in with Google." },
     Tool { id: "droid", name: "Factory Droid", runnable: false, binaries: &["droid"], apps: &[], extensions: &[], get_agent: "" },
     Tool { id: "cline", name: "Cline", runnable: false, binaries: &["cline"], apps: &[], extensions: &["saoudrizwan.claude-dev"], get_agent: "" },
     Tool { id: "roo", name: "Roo Code", runnable: false, binaries: &[], apps: &[], extensions: &["rooveterinaryinc.roo-cline"], get_agent: "" },
@@ -546,15 +594,15 @@ const TOOLS: &[Tool] = &[
 pub struct FoundTool {
     pub id: &'static str,
     pub name: &'static str,
-    /// "ready": ThoughtWeb can run it. "needs-agent": the app is here but not its command-line agent.
-    /// "detected": installed, but ThoughtWeb can't run it yet.
+    /// "ready": Bridge can run it. "needs-agent": the app is here but not its command-line agent.
+    /// "detected": installed, but Bridge can't run it yet.
     pub state: &'static str,
     /// Where it was found: a command path, an app, or an editor extension.
     pub found: Vec<String>,
     pub hint: String,
 }
 
-/// Every AI coding tool ThoughtWeb recognizes on this Mac, from its command-line agents,
+/// Every AI coding tool Bridge recognizes on this Mac, from its command-line agents,
 /// desktop apps, and VS Code or Cursor extensions.
 pub fn scan() -> Vec<FoundTool> {
     let home = dirs::home_dir().unwrap_or_default();
@@ -593,7 +641,7 @@ pub async fn agent_scan() -> Vec<FoundTool> {
 #[derive(Serialize)]
 pub struct AgentStatus {
     pub path: Option<String>,
-    /// None when ThoughtWeb can't tell, for example for Cursor.
+    /// None when Bridge can't tell, for example for Cursor.
     pub signed_in: Option<bool>,
 }
 
@@ -714,7 +762,8 @@ pub fn agent_run(
     grant: Option<String>,
     images: Option<Vec<String>>,
 ) -> Result<String, String> {
-    let approval = Approval { allow: allow.unwrap_or_default(), grant: grant.filter(|g| g == "network" || g == "full") };
+    // "cloud": read-only Google Cloud Storage downloads you approved for this run.
+    let approval = Approval { allow: allow.unwrap_or_default(), grant: grant.filter(|g| g == "network" || g == "full" || g == "cloud") };
     let draft = draft.unwrap_or(false);
     let binary = locate(&agent).ok_or_else(|| format!("{agent} is not installed or not on a known PATH."))?;
     let instruction = instruction.trim();
@@ -737,6 +786,7 @@ pub fn agent_run(
     let started_at = git(&tree, &["rev-parse", "HEAD"]).ok();
     let git_dir = PathBuf::from(git(&tree, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
     attach_images(&tree, &git_dir, &data, images.as_deref().unwrap_or_default())?;
+    let page_state = crate::page_state::into_run(&workspace, &tree, &git_dir);
     let history_file = if draft {
         history_index.filter(|index| !index.is_empty() && index.len() <= 256_000).map(|index| -> Result<_, String> {
             let folder = tempfile::Builder::new().prefix("bridge-project-history-").tempdir()
@@ -751,7 +801,7 @@ pub fn agent_run(
         path,
     )).unwrap_or_default();
     let prompt = if draft {
-        format!("Continue this local ThoughtWeb conversation in the current Git worktree. Answer questions normally. When asked for a visual, use the local project data and relevant saved versions. Label the inputs, versions, date range, and missing data so the result can be used as evidence. Save a PNG or SVG and embed it with a relative Markdown image path. For interactivity, write one self-contained HTML file with inline scripts/styles, no external assets or network calls, and link it with a relative Markdown link. Leave generated visuals and datasets untracked unless the user explicitly asks to commit them. If asked to make changes, commit only the specific files you intentionally changed, then summarize the result. Do not push, modify the ThoughtWeb graph, or publish anything. Do not access credentials, brokerage or cloud services, or private account data. Use local fake inputs for tests.{history_hint}\n\n{instruction}")
+        format!("Continue this local Bridge conversation in the current Git worktree. Answer questions normally. When asked for a visual, use the local project data and relevant saved versions. Label the inputs, versions, date range, and missing data so the result can be used as evidence. Save a PNG or SVG and embed it with a relative Markdown image path. For interactivity, write one self-contained HTML file with inline scripts/styles, no external assets or network calls, and link it with a relative Markdown link. Leave generated visuals and datasets untracked unless the user explicitly asks to commit them. What the user typed or chose inside a page Bridge shows (scores, grades, settings) is saved as that page's localStorage keys and values in .bridge/page-state/<page file name>.json: read it when they refer to what they entered, and if you change a page so those saved values would hide your change, update or remove the matching keys there too. If asked to make changes, commit only the specific files you intentionally changed, then summarize the result. If the user tells you where the project stands now (the current strategy or version, what is deployed, a count or a result) and the opening of README.md says otherwise or leaves it out, update that opening to match in a sentence or two, keeping the rest, and commit README.md: Bridge's project overview reads it as the current description. Never put account balances, P&L from real trading, other private financial figures or secrets in it. Do not push, modify the Bridge graph, or publish anything. {cloud_rule} Use local fake inputs for tests.{history_hint}\n\n{instruction}", cloud_rule = cloud_rule(&agent, &approval))
     } else {
         crate::preview::link_data(&project_dir, &tree)?;
         brief(instruction, &workspace, &node, &branch, &cli(), context.as_deref(), &metric_names(&graph))
@@ -787,14 +837,22 @@ pub fn agent_run(
                 if agent == "codex" {
                     let _ = app.emit("usage-changed", ());
                 }
+                // Antigravity reports its quota when asked.
+                if agent == "antigravity" && stream == "stdout" {
+                    crate::usage::refresh_antigravity();
+                    let _ = app.emit("usage-changed", ());
+                }
             });
         }
     }
     runs.0.lock().unwrap().insert(run.clone(), child);
     let (runs, tree_path) = (runs.0.clone(), tree.clone());
 
+    let busy = crate::local::AgentBusy::start();
     std::thread::spawn(move || {
         let _history_file = history_file;
+        // The local model's background work waits until this run ends.
+        let _busy = busy;
         let started = Instant::now();
         drop(done_tx);
         let (code, mut message) = loop {
@@ -825,6 +883,8 @@ pub fn agent_run(
             let left = until.saturating_duration_since(Instant::now());
             if done_rx.recv_timeout(left).is_err() { break }
         }
+        // Saved page edits the AI updated go back where the pages read them.
+        crate::page_state::from_run(&workspace, &tree_path, &page_state);
         // Codex's sandbox can't write to the repository's Git folder, so Bridge commits what the run left,
         // for conversations as well as experiments; otherwise a Codex conversation could never save its work.
         if code == Some(0) {
@@ -833,6 +893,8 @@ pub fn agent_run(
             }
             // One message, one saved version: commits the AI made along the way are folded into one named after the request.
             if draft { if let Some(start) = &started_at { let _ = fold_run(&tree_path, start.trim(), &subject); } }
+            // A big file the AI committed itself would block this chat's backups from now on: it stays on this Mac.
+            if let Some(start) = &started_at { crate::project::drop_bulky_from(&tree_path, Some(start.trim())); }
         }
         let head = git(&tree_path, &["rev-parse", "HEAD"]).ok();
         let changed = head.is_some() && head != started_at;
@@ -1079,7 +1141,13 @@ mod approval_tests {
         let codex = args("codex", &Approval { allow: vec![], grant: Some("network".into()) });
         assert!(codex.iter().any(|a| a == "sandbox_workspace_write.network_access=true") && codex.iter().any(|a| a == "workspace-write"));
         assert!(args("codex", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "danger-full-access"));
-        assert!(args("gemini", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "yolo"));
+        let agy = args("antigravity", &Approval { allow: vec!["sips:*".into(), "make dist".into()], grant: None });
+        assert!(agy.windows(2).any(|w| w == ["-p", "x"]) && agy.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+        assert!(agy.windows(2).any(|w| w == ["--add-dir", "/tmp"]) && !agy.iter().any(|a| a == "--dangerously-skip-permissions"));
+        let settings: serde_json::Value = serde_json::from_str(agy.windows(2).find(|w| w[0] == "--settings").map(|w| w[1].as_str()).unwrap()).unwrap();
+        let allow: Vec<&str> = settings["permissions"]["allow"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(allow.contains(&"write_file(/tmp)") && allow.contains(&"command(sips)") && allow.contains(&"command(make dist)"), "{allow:?}");
+        assert!(args("antigravity", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "--dangerously-skip-permissions"));
         assert!(args("cursor", &Approval { allow: vec![], grant: Some("full".into()) }).iter().any(|a| a == "--force"));
         let copilot = args("copilot", &Approval { allow: vec!["sips:*".into()], grant: None });
         assert!(copilot.iter().any(|a| a == "shell(sips:*)") && copilot.iter().any(|a| a == "shell(git push)") && !copilot.iter().any(|a| a == "--allow-all"));
@@ -1156,7 +1224,7 @@ fn fold_run(tree: &Path, start: &str, subject: &str) -> Result<(), String> {
     if count == 1 && git(tree, &["log", "-1", "--format=%s"])?.trim() == subject { return Ok(()) }
     git(tree, &["reset", "--soft", start])?;
     git(tree, &["commit", "-q", "--no-verify", "-m", subject])
-        .or_else(|_| git(tree, &["-c", "user.name=ThoughtWeb", "-c", "user.email=thoughtweb@localhost", "commit", "-q", "--no-verify", "-m", subject]))
+        .or_else(|_| git(tree, &["-c", "user.name=Bridge", "-c", "user.email=bridge@localhost", "commit", "-q", "--no-verify", "-m", subject]))
         .map(|_| ())
 }
 
@@ -1219,6 +1287,7 @@ fn commit_leftovers(tree: &Path, message: &str) -> Result<(), String> {
     if git(tree, &["status", "--porcelain"])?.is_empty() {
         return Ok(());
     }
+    crate::project::keep_bulky_local(tree);
     git(tree, &["add", "-A"])?;
     // Status can list stale entries (for example after an agent rebuilt git's index itself) that
     // stage to nothing. Only commit when something is really staged.
@@ -1226,7 +1295,7 @@ fn commit_leftovers(tree: &Path, message: &str) -> Result<(), String> {
         return Ok(());
     }
     git(tree, &["commit", "-q", "-m", message])
-        .or_else(|_| git(tree, &["-c", "user.name=ThoughtWeb", "-c", "user.email=thoughtweb@localhost", "commit", "-q", "-m", message]))
+        .or_else(|_| git(tree, &["-c", "user.name=Bridge", "-c", "user.email=bridge@localhost", "commit", "-q", "-m", message]))
         .map(|_| ())
         .map_err(|e| format!("Could not commit the agent's changes: {e}"))
 }
@@ -1293,6 +1362,18 @@ mod tests {
         assert!(envs.contains(&("TW_TEST_SCHWAB_TOKEN".into(), None)), "broker token must be removed");
         assert!(!envs.iter().any(|(k, v)| k == "ANTHROPIC_TW_TEST_KEY" && v.is_none()), "the agent's own sign-in stays");
         assert!(envs.iter().any(|(k, _)| k == "CLOUDSDK_CONFIG"));
+        // Approved Google Cloud downloads: the gcloud sign-in stays, and only listing, reading and downloading are allowed.
+        let cloud = Approval { allow: vec![], grant: Some("cloud".into()) };
+        let c = command("claude", Path::new("/usr/bin/true"), "x", dir.path(), Some(dir.path()), dir.path(), None, &cloud);
+        assert!(!c.get_envs().any(|(k, _)| k == "CLOUDSDK_CONFIG"), "gcloud uses your own sign-in");
+        assert!(c.get_envs().any(|(k, v)| k == "TW_TEST_SCHWAB_TOKEN" && v.is_none()), "other secrets still go");
+        let allowed: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(allowed.iter().any(|a| a == "Bash(gcloud storage cp gs://:*)") && !allowed.iter().any(|a| a == "Bash(gcloud:*)"));
+        assert!(!command("claude", Path::new("/usr/bin/true"), "x", dir.path(), None, dir.path(), None, &Approval::default()).get_args().any(|a| a.to_string_lossy().contains("gcloud")), "no cloud unless approved");
+        assert!(cloud_rule("claude", &Approval::default()).contains(NEEDS_CLOUD) && cloud_rule("claude", &cloud).contains("Never upload"));
+        assert!(cloud_rule("codex", &Approval::default()).contains(NEEDS_CLOUD), "every AI can ask");
+        let codex = command("codex", Path::new("/usr/bin/true"), "x", dir.path(), None, dir.path(), None, &cloud);
+        assert!(codex.get_args().any(|a| a == "danger-full-access") && !codex.get_envs().any(|(k, _)| k == "CLOUDSDK_CONFIG"));
     }
 
     use super::*;
@@ -1371,7 +1452,7 @@ mod tests {
         let out = command("claude", &fake, &prompt, &tree, Some(data.path()), &git_dir, Some("opus"), &Approval::default()).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(text.starts_with("--model opus -p") && text.contains("ThoughtWeb run") && prompt.contains("builds on node `v1`") && text.contains(&format!("data={}", data.path().display())), "{text}");
+        assert!(text.starts_with("--model opus -p") && text.contains("Bridge run") && prompt.contains("builds on node `v1`") && text.contains(&format!("data={}", data.path().display())), "{text}");
         let sha = git(&tree, &["rev-parse", "--short", "HEAD"]).unwrap();
         assert!(!r.join("page.html").exists(), "main checkout must stay untouched");
         record(data.path(), &graph.id, "claude-proposal", &format!("claude-proposal@{sha}")).unwrap();
@@ -1397,7 +1478,7 @@ mod tests {
 
 #[cfg(test)]
 mod this_mac {
-    /// Prints what ThoughtWeb finds on this computer. Run with --ignored --nocapture.
+    /// Prints what Bridge finds on this computer. Run with --ignored --nocapture.
     #[test]
     #[ignore]
     fn shows_installed_agents() {
@@ -1417,6 +1498,36 @@ mod real_run {
     /// Runs a real agent for one node exactly as the app's Build button does, without the window.
     /// Uses the real data folder and the agent's own account, so it only runs when asked:
     /// TW_RUN_AGENT=codex TW_RUN_WORKSPACE=… TW_RUN_NODE=… cargo test real_run -- --ignored --nocapture
+    #[test]
+    /// A real run of an installed AI with Bridge's own command: edit a file in a worktree and commit it.
+    /// TW_RUN_AGENT=antigravity cargo test --release real_agent_edits_and_commits -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_agent_edits_and_commits() {
+        let agent = std::env::var("TW_RUN_AGENT").unwrap_or_else(|_| "antigravity".into());
+        let binary = locate(&agent).expect("agent not found");
+        let dir = tempfile::tempdir().unwrap();
+        let (project, trees) = (dir.path().join("project"), dir.path().join("trees"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("notes.md"), "# Notes\n").unwrap();
+        crate::project::baseline(&project).unwrap();
+        let tree = worktree(&project, &trees, "draft/real", None).unwrap();
+        let git_dir = PathBuf::from(git(&tree, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap());
+        let before = git(&tree, &["rev-parse", "HEAD"]).unwrap();
+        let prompt = "Add a line 'Second line' to notes.md, then commit it with git add notes.md and git commit -m 'Add second line'. Reply with one short sentence.";
+        let mut child = command(&agent, &binary, prompt, &tree, None, &git_dir, None, &Approval::default()).spawn().unwrap();
+        let err = child.stderr.take().unwrap();
+        let errs = std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).for_each(|l| println!("[stderr] {l}")));
+        for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+            if !line.contains("\"event\":\"init\"") { println!("{}", &line[..line.len().min(400)]); }
+        }
+        let status = child.wait().unwrap();
+        let _ = errs.join();
+        println!("== exit {status}");
+        assert!(std::fs::read_to_string(tree.join("notes.md")).unwrap().contains("Second line"), "the edit wasn't made");
+        assert_ne!(git(&tree, &["rev-parse", "HEAD"]).unwrap(), before, "nothing was committed");
+    }
+
     #[test]
     #[ignore]
     fn build_node_with_real_agent() {

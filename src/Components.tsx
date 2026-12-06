@@ -46,11 +46,11 @@ const kindWords: Record<SearchItem['kind'], string> = { era: 'Era', chat: 'Chat'
 const statusWords: Record<string, string> = { current: 'Current', kept: 'Kept', superseded: 'Replaced', rejected: 'Ruled out', archived: 'Archived', info: 'Finding' }
 
 /** Asks the local AI to map the project. Earlier hand moves carry over. */
-export async function makeProjectMap(project: string, items: SearchItem[], previous?: ProjectMap, step: (label: string) => void = () => undefined): Promise<ProjectMap> {
+export async function makeProjectMap(project: string, items: SearchItem[], previous?: ProjectMap, step: (label: string) => void = () => undefined, workspace?: string): Promise<ProjectMap> {
   step(`Step 1 of 3: writing the ${project} overview and components`)
   const sources = [...items].sort(newestFirst).slice(0, 60)
   const reply = await invoke<{ overview: string; components: { name: string; summary: string; records: number[] }[] }>('local_project_map', {
-    project, existing: previous?.components.map(c => c.name) ?? [], previous: previous?.overview ?? '', sources: sources.map(item => ({ title: `${previous?.overview && !previous.sources.includes(item.id) ? 'NEW ' : ''}${kindWords[item.kind]}: ${item.title}`, date: day(item.at), text: `${item.status ? `${statusWords[item.status] ?? item.status}. ` : ''}${item.text}` })),
+    project, workspace, existing: previous?.components.map(c => c.name) ?? [], previous: previous?.overview ?? '', sources: sources.map(item => ({ title: `${previous?.overview && !previous.sources.includes(item.id) ? 'NEW ' : ''}${kindWords[item.kind]}: ${item.title}`, date: day(item.at), text: `${item.status ? `${statusWords[item.status] ?? item.status}. ` : ''}${item.text}` })),
   })
   const seen = new Set<string>()
   const components = reply.components.flatMap(c => {

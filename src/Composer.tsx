@@ -27,13 +27,13 @@ export function targetsFor(agents: AgentInfo[], models?: AiModels): Target[] {
   return [
     ...(has('claude') ? claude : []),
     ...(has('codex') ? codex : []),
-    ...(has('gemini') ? [{ key: 'gemini', label: 'Auto', agent: 'gemini' }] : []),
     ...(has('cursor') ? [{ key: 'cursor', label: 'Cursor', agent: 'cursor' }] : []),
     ...(has('copilot') ? [{ key: 'copilot', label: 'Auto', agent: 'copilot' }] : []),
+    ...(has('antigravity') ? [{ key: 'antigravity', label: 'Auto', agent: 'antigravity' }] : []),
   ]
 }
 const short = (label: string) => label.replace(/^(?:Claude |GPT-)/, '')
-const families: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini', copilot: 'Copilot' }
+const families: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini', copilot: 'Copilot', qwen: 'Qwen Code', antigravity: 'Antigravity' }
 
 /** Who answers: one button showing the current model, opening a menu grouped by AI. */
 function ModelMenu({ options, target, choose }: { options: Target[]; target?: Target; choose: (target: Target) => void }) {
@@ -164,12 +164,17 @@ export const Composer = forwardRef<HTMLTextAreaElement, Props>(function Composer
   const [sending, setSending] = useState(false)
   const input = useRef<HTMLTextAreaElement>(null)
   useImperativeHandle(ref, () => input.current!)
+  // A message longer than one line gets the box's whole width, with the buttons on a row below it. It stays that way
+  // until the box is emptied, so the buttons don't jump back and forth as the text crosses the line.
+  const [tall, setTall] = useState(false)
   useLayoutEffect(() => {
     const field = input.current
     if (!field) return
     const resize = () => {
       field.style.height = '30px'
       field.style.height = `${Math.min(180, Math.max(30, field.scrollHeight))}px`
+      if (!text) setTall(false)
+      else if (field.scrollHeight > 36 || text.includes('\n')) setTall(true)
     }
     resize()
     let width = field.clientWidth
@@ -271,7 +276,7 @@ export const Composer = forwardRef<HTMLTextAreaElement, Props>(function Composer
     }
   }
   const top = mode === 'prompt' && !queued ? shown[0] : undefined
-  return <div className={`composer mode-${mode}`}>
+  return <div className={`composer mode-${mode}${tall ? ' tall' : ''}`}>
     {top && <aside className="tried-before" aria-live="polite">
       <header><History size={13} aria-hidden="true" /><span>Tried before · {searchWhen(top.at)}{top.status ? ` · ${searchStatusWords[top.status] ?? top.status}` : ''}</span>
         <button type="button" className="icon-button" aria-label="Dismiss suggestions for this message" title="Dismiss suggestions for this message" onClick={() => { setSuggestionsDismissed(true); setRelated({ text: '', items: [] }) }}><X size={12} /></button></header>

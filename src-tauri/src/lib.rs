@@ -128,7 +128,9 @@ pub struct Project {
     pub index_files: bool,
     #[serde(default)]
     pub share_chat_context: bool,
-    #[serde(default)]
+    /// No longer used (the project-specific replay adapter was removed). Still read so older graph files load,
+    /// and dropped the next time the graph is saved.
+    #[serde(default, skip_serializing)]
     pub local_replay: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -309,7 +311,7 @@ pub fn desktop_root() -> Result<PathBuf> {
 
 pub fn move_workspaces(source: &Path, destination: &Path) -> Result<()> {
     if !fs::symlink_metadata(source)?.is_dir() || !source.join(".initialized").is_file() {
-        return Err("The source is not an initialized ThoughtWeb directory".into());
+        return Err("The source is not an initialized Bridge directory".into());
     }
     if fs::symlink_metadata(destination).is_ok() {
         return Err("The destination already exists. No files were moved.".into());

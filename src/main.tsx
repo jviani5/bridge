@@ -12,7 +12,7 @@ import { listen } from '@tauri-apps/api/event'
 import { createRoot } from 'react-dom/client'
 import { BookOpen, BookPlus, ChevronsUpDown, Ellipsis, Github, Menu, Pin, Plus } from 'lucide-react'
 import { Toaster, toast } from 'sonner'
-import { parseReplay, ReplayDialog, ReplayReply, replayRule, replayTime, type ReplayResult, type ReplaySpec } from './BotReplay'
+import { VisualDialog } from './VisualDialog'
 import { ChatReply, visualMime, type VisualSource } from './ChatReply'
 import { recommendVersion, type HistoryVersion } from './VersionBuckets'
 import type { ProgressRecord } from './Progress'
@@ -33,8 +33,8 @@ import { ApprovalBar, approvalFor } from './Approvals'
 import { SetupGate } from './SetupGate'
 import { OutsideUpdate, type OutsideState, type OutsideTurn } from './OutsideUpdate'
 import { BringBackCard, bringBackQuery } from './BringBack'
-import { SidePane, openInPane, usePane } from './SidePane'
-import { ChatHistory, PromptText, type GroupAction, GROUPING, chapterViews, continuesChapter, regroup, earlierVersions, loadActive, loadThreads, metricsIn, saveActive, saveThreads, threadNode, threadReplyKey, threadTurns, withoutSessionPrompt, type HistoryEntry, type Thread } from './Chat'
+import { SidePane, openInPane, refreshPane, usePane } from './SidePane'
+import { ChatHistory, type GroupAction, GROUPING, chapterViews, continuesChapter, regroup, earlierVersions, loadActive, loadThreads, metricsIn, saveActive, saveThreads, threadNode, threadReplyKey, threadTurns, withoutSessionPrompt, type HistoryEntry, type Thread } from './Chat'
 import '@fontsource-variable/inter'
 import './style.css'
 import { eraRange, placeInEras, resultChips, type Era, type HistoryDoc } from './Eras'
@@ -64,14 +64,14 @@ function ago(at: number) {
 }
 
 /** Messages that ask to see something get a chart, made from the project's own code and data. */
-const wantsVisual = (text: string) => /\b(?:show|chart|plot|graph|visuali[sz]e|draw|picture|compare|replay)\b/i.test(text)
+const wantsVisual = (text: string) => /\b(?:show|chart|plot|graph|visuali[sz]e|draw|picture|compare)\b/i.test(text)
   && !/^\s*(?:what|why|how|which|is|are|does|do)\b[^?]*\?\s*$/i.test(text)
 const visualBrief = [
   'This message asks for a visual. Make it from the project\'s own code and data, not from memory:',
   'write a short script, run it, and save one clear chart as a PNG under .bridge/visuals/ with a descriptive file name (an SVG is fine if PNG tools aren\'t available)',
   '(axes labeled with units, each version named in the legend, the date range in the title).',
   'To compare versions, run each version\'s code from Git (for example in a temporary worktree or with git show <commit>:<file>) on the same data.',
-  '"Last week" means the most recent five trading days in the project\'s data.',
+  '"Last week" means the most recent seven days in the project\'s data.',
   'Embed the chart in your reply with Markdown image syntax and its relative path, say in one or two sentences what it shows, and verify that the file actually exists before linking it. Bridge saves the generated files.',
   'To show how a web page or interface looks, don\'t draw it: save the page itself as one self-contained HTML file under .bridge/visuals/ (CSS inlined, images inlined or left out) and link it as a normal Markdown link, like [Homepage](.bridge/visuals/homepage.html). Bridge shows it live in the chat.',
 ].join(' ')
@@ -108,9 +108,7 @@ const within = <T,>(ms: number, work: Promise<T>, fallback: T) =>
   Promise.race([work.catch(() => fallback), new Promise<T>(done => window.setTimeout(() => done(fallback), ms))])
 
 function App() {
-  const [replayReply, setReplayReply] = useState<{ workspace: string; project: string; prompt: string; thread?: string; spec?: ReplaySpec; result?: ReplayResult; error?: string }>()
-  const [replayPage, setReplayPage] = useState<{ url: string; day: string; title?: string; image?: boolean }>()
-  const [replaying, setReplaying] = useState(false)
+  const [visualPage, setVisualPage] = useState<{ url: string; title?: string; image?: boolean }>()
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   // Open straight into the last project; the start screen is for the first launch and new projects.
   const [start, setStart] = useState<{ step?: 'new' } | null>(() => localStorage.getItem('thoughtweb.workspace') ? null : {})
@@ -275,15 +273,13 @@ function App() {
         { key: 'capabilities', label: 'Optional project capabilities', optional: true, choices: [
           { value: 'files', label: 'Search committed files with the local AI', checked: project?.index_files },
           { value: 'chat', label: 'Include summaries of past chats in AI prompts', checked: project?.share_chat_context },
-          { value: 'replay', label: 'Enable the linked folder’s local replay adapter', checked: project?.local_replay,
-            hint: 'Runs live/bridge_replay.py with this workspace’s saved snapshots.' },
         ] },
       ],
       submit: async ({ name, path, repository, capabilities }) => {
         if (!await api.folderExists(path)) throw new Error('Enter an absolute path to an existing folder.')
         const enabled = new Set(capabilities?.split('\n'))
         const next = { id: project?.id ?? id(), name, path, repository,
-          index_files: enabled.has('files'), share_chat_context: enabled.has('chat'), local_replay: enabled.has('replay') }
+          index_files: enabled.has('files'), share_chat_context: enabled.has('chat') }
         await commit({ ...base, projects: [...base.projects.filter(item => item.id !== next.id), next] }, project ? 'Updated external project' : 'Linked external project')
       },
     })
@@ -576,17 +572,13 @@ function App() {
   }
 
 
-  async function getReplay(workspace: string, project: string, spec: ReplaySpec): Promise<ReplayResult> {
-    return invoke<ReplayResult>('bot_replay', { workspace, project, day: spec.day, percent: spec.percent, compare: spec.compare })
-  }
-
   useEffect(() => {
-    if (replayPage?.image) return () => URL.revokeObjectURL(replayPage.url)
-  }, [replayPage])
+    if (visualPage?.image) return () => URL.revokeObjectURL(visualPage.url)
+  }, [visualPage])
 
   function openProjectVisual(workspace: string, file: VisualSource) {
     const read = () => invoke<string>('draft_visual_preview', { workspace, draft: file.draft, path: file.path })
-    void read().then(url => openInPane({ kind: 'html', url, title: file.name, reload: read })).catch(report)
+    void read().then(url => openInPane({ kind: 'html', url, title: file.name, reload: read, source: { workspace, draft: file.draft, path: file.path } })).catch(report)
   }
 
   /** The version a chart or finding most likely belongs to: named in the prompt, from its checkpoint, else the current one. */
@@ -653,7 +645,7 @@ function App() {
       const mime = visualMime(file.name)
       if (mime === 'application/octet-stream') { openProgress(`version:${nodeId}`); return }
       void api.asset(graph.id, file.id).then(bytes => {
-        setReplayPage({ url: URL.createObjectURL(new Blob([bytes], { type: mime })), day: '', title: file.name, image: true })
+        setVisualPage({ url: URL.createObjectURL(new Blob([bytes], { type: mime })), title: file.name, image: true })
       }).catch(report)
       return
     }
@@ -695,18 +687,8 @@ function App() {
         .then(bytes => {
           const url = file.html ? JSON.parse(new TextDecoder().decode(bytes)) as string
             : URL.createObjectURL(new Blob([bytes], { type: visualMime(file.name) }))
-          setReplayPage({ url, title: record.title, day: '', image: !file.html })
+          setVisualPage({ url, title: record.title, image: !file.html })
         }).catch(report)
-      return
-    }
-    if (reference.startsWith('replay:')) {
-      const spec = progressRecords.find(entry => entry.id === reference.slice(7))?.replay
-      const linked = graph?.projects.find(project => project.id === (thread?.project ?? graph?.projects[0]?.id))
-      if (!spec || !graph || !linked?.local_replay) { toast.error('That replay record is unavailable for the linked project.'); return }
-      void getReplay(graph.id, linked.id, spec).then(result => {
-        if (result.fingerprint !== spec.fingerprint) throw new Error('The local snapshot or replay result differs from the saved evidence.')
-        setReplayPage({ url: result.url, day: spec.day })
-      }).catch(report)
       return
     }
     if (reference.startsWith('era:')) {
@@ -722,7 +704,7 @@ function App() {
     requestAnimationFrame(() => document.getElementById(`progress-${reference}`)?.scrollIntoView({ block: 'nearest' }))
   }
 
-  function recordProgress(entry?: HistoryEntry, replay?: { spec: ReplaySpec; result: ReplayResult }, edit = false) {
+  function recordProgress(entry?: HistoryEntry, edit = false) {
     const key = progressKey
     if (!key) return
     const chapter = entry?.kind === 'chapter' ? entry.view : undefined
@@ -731,7 +713,7 @@ function App() {
     const suggested = saved?.version ?? recommendVersion(historyVersions, last?.prompt ?? '', last?.commit ?? chapter?.thread.base, activeEra)
     const options = ['Proposed', 'Tested', 'Adopted', 'Ruled out'].map(value => ({ value, label: value }))
     // A part of the chat saves in one click from what it already says; the form is only for editing afterwards.
-    if (chapter && !replay && !edit) {
+    if (chapter && !edit) {
       const record: ProgressRecord = { id: saved?.id ?? id(), at: saved?.at ?? today(), title: saved?.title ?? chapter.label,
         status: saved?.status ?? (last?.commit ? 'Tested' : 'Proposed'),
         change: saved?.change ?? chapter.summary ?? plain(last?.reply ?? '').slice(0, 600),
@@ -741,7 +723,7 @@ function App() {
       const next = { ...reviewedProgress, [key]: [...(reviewedProgress[key] ?? []).filter(item => item.id !== record.id), record] }
       localStorage.setItem('bridge.progress.v1', JSON.stringify(next))
       setReviewedProgress(next)
-      toast.success(`Saved as a finding: ${record.title}`, { description: 'Search, the overview and future prompts will use it.', action: { label: 'Edit', onClick: () => recordProgress(entry, undefined, true) },
+      toast.success(`Saved as a finding: ${record.title}`, { description: 'Search, the overview and future prompts will use it.', action: { label: 'Edit', onClick: () => recordProgress(entry, true) },
         cancel: { label: 'Undo', onClick: () => { localStorage.setItem('bridge.progress.v1', JSON.stringify(before)); setReviewedProgress(before) } } })
       return
     }
@@ -751,17 +733,16 @@ function App() {
       action: 'Save',
       fields: [
         ...versionField(suggested),
-        { key: 'title', label: 'Name', value: saved?.title ?? chapter?.label ?? (replay ? `Bot replay · ${replay.spec.day}` : undefined), max: 140 },
+        { key: 'title', label: 'Name', value: saved?.title ?? chapter?.label, max: 140 },
         { key: 'status', label: 'Status', value: saved?.status ?? 'Proposed', options },
-        { key: 'change', label: 'What changed', value: saved?.change ?? chapter?.summary ?? (replay ? replayRule(replay.spec) : last?.reply.trim().slice(0, 600) ?? ''), multiline: true, max: 600 },
-        { key: 'baseline', label: 'Compared with', value: saved?.baseline ?? (replay?.spec.compare != null ? `Close pullback ${replay.spec.compare}% of body; wick pullback $0.40` : ''), optional: true, max: 240 },
-        { key: 'outcome', label: 'Result', value: saved?.outcome ?? (replay ? `${replay.spec.day} through ${replayTime(replay.result.latest)} · ${replay.result.flagged} flags${replay.spec.compare != null ? ` · ${replay.result.added} added, ${replay.result.removed} removed` : ''}` : ''), optional: true, multiline: true, max: 600 },
-        { key: 'decision', label: replay ? 'Why this finding matters' : 'What we kept or why we ruled it out', value: saved?.decision ?? '', optional: !replay, multiline: true, max: 600 },
+        { key: 'change', label: 'What changed', value: saved?.change ?? chapter?.summary ?? last?.reply.trim().slice(0, 600) ?? '', multiline: true, max: 600 },
+        { key: 'baseline', label: 'Compared with', value: saved?.baseline ?? '', optional: true, max: 240 },
+        { key: 'outcome', label: 'Result', value: saved?.outcome ?? '', optional: true, multiline: true, max: 600 },
+        { key: 'decision', label: 'What we kept or why we ruled it out', value: saved?.decision ?? '', optional: true, multiline: true, max: 600 },
       ],
       submit: ({ title, status, change, baseline, outcome, decision, version }) => {
         const record: ProgressRecord = { id: saved?.id ?? id(), at: saved?.at ?? today(), title, status, change, baseline, outcome, decision, version,
-          source: chapter ? `chapter:${chapter.chapter.id}` : undefined,
-          replay: replay ? { ...replay.spec, fingerprint: replay.result.fingerprint } : saved?.replay }
+          source: chapter ? `chapter:${chapter.chapter.id}` : undefined }
         const next = { ...reviewedProgress, [key]: [...(reviewedProgress[key] ?? []).filter(item => item.id !== record.id), record] }
         localStorage.setItem('bridge.progress.v1', JSON.stringify(next))
         setReviewedProgress(next)
@@ -842,27 +823,11 @@ function App() {
     return { run, turns, commit: run?.commit ?? t.commit }
   }
   /** Sends a message, filing it into the current group or starting a new one. */
-  async function sendToThread(idea: string, chosen: Target, related: Related[] = [], approval?: { allow?: string[]; grant?: 'network' | 'full' }, fresh = false): Promise<boolean> {
+  async function sendToThread(idea: string, chosen: Target, related: Related[] = [], approval?: { allow?: string[]; grant?: 'network' | 'full' | 'cloud' }, fresh = false): Promise<boolean> {
     const g = snapshot.current
     if (!g || g.id !== graph?.id) return false
     const project = thread?.project ?? g.projects[0]?.id
     const linked = g.projects.find(item => item.id === project)
-    if (linked?.local_replay) {
-      const spec = parseReplay(idea, replayReply?.workspace === g.id && replayReply.project === linked.id && replayReply.thread === thread?.id ? replayReply.spec : undefined)
-      if (spec !== null) {
-        if (replaying) return false
-        const threadId = thread?.id
-        setReplaying(true)
-        try {
-          if (typeof spec === 'string') throw new Error(spec)
-          const result = await getReplay(g.id, linked.id, spec)
-          setReplayReply({ workspace: g.id, project: linked.id, prompt: idea, thread: threadId, spec, result })
-        } catch (error) {
-          setReplayReply({ workspace: g.id, project: linked.id, prompt: idea, thread: threadId, error: message(error) })
-        } finally { setReplaying(false) }
-        return true
-      }
-    }
     if (!project) { toast.error('Link a project folder first, from the project name menu at the top.'); return false }
     const question = prefill?.workspace === g.id && prefill.text.trim() === idea.trim() ? prefill.question : undefined
     const questionPart = question?.component ? components.find(part => part.id === question.component) : undefined
@@ -937,16 +902,22 @@ function App() {
       if (currentStrategy && sharedProgress.length) context.splice(1, 0, `Current recorded strategy: ${currentStrategy.title}. ${currentStrategy.change} (#bridge-history-${currentStrategy.id})`)
       const historyIndex = sharedProgress.length ? JSON.stringify(sharedProgress.slice(0, 80)) : undefined
       if (fromEntry?.kind === 'chapter') context.splice(1, 0, `This chat branches from group ${fromEntry.id}; its current checkpoint takes precedence over other project history.`)
-      const recent = next.turns.filter(turn => turn.chapter === chapter.id).slice(-2).map(turn =>
-        `Recent exchange:\nUser: ${turn.prompt.slice(0, 1000)}\n${turn.speaker}: ${turn.reply.slice(0, 1400)}`)
+      // The conversation so far, like a terminal session: the last few exchanges of this chat whatever part of it they
+      // belong to, so "add this plan to the README" knows which plan. The newest reply is kept nearly whole.
+      const recent = next.turns.filter(turn => turn.prompt.trim() || turn.reply.trim()).slice(-3).map((turn, index, all) => {
+        const newest = index === all.length - 1
+        const reply = turn.reply.length > (newest ? 16_000 : 3_000) ? `${turn.reply.slice(0, newest ? 16_000 : 3_000)}\n…(rest of this reply cut)` : turn.reply
+        return `${newest ? 'Previous exchange (what "this" or "that" in the latest message most likely refers to)' : 'Earlier exchange'}:\nUser: ${turn.prompt.slice(0, newest ? 4000 : 1500)}\n${turn.speaker}: ${reply}`
+      })
       // "No history": a quick one-off goes without the project's memory, only the rules for working in it.
       const instruction = buildMemoryInstruction(idea, [
         ...(fresh ? [] : context),
         'If you measure results, print each as METRIC Name=value;unit;higher (or ;lower), reusing existing metric names.',
         'Bridge commits your changes itself when you finish, so you do not need to commit, and do not mention commit, push or Git index-lock errors in your reply.',
+        ...(chosen.agent === 'claude' ? ['Run shell commands as plain, separate commands with literal paths: Bridge approves commands by program, and its check refuses anything that uses $( ), backticks, shell variables like $d, or ( ) groups, even when every program in it is allowed. For a scratch folder, use a fixed path such as /tmp/bridge-check.'] : []),
         'Keep every secret (API keys, tokens, passwords) in .bridge/secrets.env and read it from there. That file is never committed or pushed; everything else is backed up to GitHub automatically, so never put a secret anywhere else or print one in a reply.',
         ...(wantsVisual(idea) || wantsInteractive(idea) ? [wantsInteractive(idea) ? interactiveBrief : visualBrief] : []),
-      ], fresh ? [] : recent)
+      ], recent)
       if (active.current !== g.id) return false
       storeThreads({ ...threadsRef.current, [next.id]: next })
       setComponent(part?.id ?? null)
@@ -1460,7 +1431,7 @@ function App() {
       text: [n.summary, (n.metrics ?? []).map(m => `${m.name} ${formatMetric({ value: m.value, unit: m.unit ?? '' })}`).join(', '), n.body.slice(0, 1200)].filter(Boolean).join(' ') })),
     ...graph.nodes.filter(n => n.kind === 'note' || n.kind === 'research').map(n => ({ id: `note:${n.id}`, kind: 'note' as const, title: n.title, at: n.updated || n.created, ref: `note:${n.id}`,
       text: [n.summary, n.body.slice(0, 1500)].filter(Boolean).join(' ') })),
-    ...savedRecords.filter(r => !r.id.startsWith('existing-')).map(r => ({ id: `evidence:${r.id}`, kind: 'evidence' as const, title: r.title, at: r.at, ref: r.visual ? `visual:${r.id}` : r.replay ? `replay:${r.id}` : r.id,
+    ...savedRecords.filter(r => !r.id.startsWith('existing-')).map(r => ({ id: `evidence:${r.id}`, kind: 'evidence' as const, title: r.title, at: r.at, ref: r.visual ? `visual:${r.id}` : r.id,
       text: [r.change, r.baseline, r.outcome, r.decision].filter(Boolean).join(' ') })),
   ] : []
   // Same content, same list: the search only re-runs when what it searches actually changes.
@@ -1484,7 +1455,7 @@ function App() {
     setMapping(workspaceId); setMapError('')
     try {
       const before = mapsRef.current[workspaceId] ?? (demo ? demoMap : undefined)
-      const updated = await localJob(`Updating the ${name} overview`, step => makeProjectMap(name, searchItems, before, step))
+      const updated = await localJob(`Updating the ${name} overview`, step => makeProjectMap(name, searchItems, before, step, workspaceId))
       const latest = mapsRef.current[workspaceId]
       const reviewed = latest?.questions?.filter(question => question.by === 'run') ?? []
       const reviewedIds = new Set(reviewed.map(question => question.id))
@@ -1528,7 +1499,7 @@ function App() {
   // Every earlier prompt and reply in this project, across its chats, for "asked something like this before".
   const pastTurns = useMemo(() => workspaceThreads.flatMap(t => savedThread(t).turns
     .filter(turn => turn.speaker !== 'Bridge').map(turn => ({ prompt: turn.prompt, reply: turn.reply, at: turn.at, speaker: turn.speaker, thread: t, turn }))), [threads, graph?.id])
-  // Earlier work like the prompt being typed. Unpublished Bot chats stay out, as they do from the AI's context.
+  // Earlier work like the prompt being typed. Chats from projects that keep them private (chat sharing off) stay out, as they do from the AI's context.
   const findRelated = useCallback((text: string) => relatedWork(searchItems.filter(item => item.kind !== 'chat' || graph?.projects.find(item => item.id === checkpointProject)?.share_chat_context), text), [searchItems, graph, checkpointProject])
   const matchDraftComponent = useCallback(async (text: string, related: Related[]) => {
     if (component || thread?.from || !projectMap || bringBackQuery(text)) return undefined
@@ -1642,6 +1613,8 @@ function App() {
     try {
       const shared = thread && !thread.from ? `draft/${thread.id}` : null
       const result = await invoke<{ commit: string; pushed: boolean; merged: boolean; note: string; turns: OutsideTurn[]; draft_tip: string | null }>('update_from_outside', { workspace: workspaceId, project, shared })
+      // Work from outside may have changed what's open in the panel: show its new version.
+      void refreshPane()
       // The outside conversations join the project's one line of work: when the work was merged into the open chat,
       // they become its newest parts; otherwise a chat of their own. Either way they're sorted into components.
       if (result.turns.length) {
@@ -1714,7 +1687,7 @@ function App() {
   })()
 
   return <div className="app-shell">
-    <ReplayDialog replay={replayPage} close={() => setReplayPage(undefined)} />
+    <VisualDialog page={visualPage} close={() => setVisualPage(undefined)} />
     <aside className={`sidebar${sidebar ? ' sidebar-open' : ''}`} aria-label="Projects">
       <div className="titlebar-space" data-tauri-drag-region />
       {!(graph && !browsing) && <div className="brand" data-tauri-drag-region><button type="button" className="brand-home" aria-label="Show the start screen" title="Start screen" onClick={() => setStart({})} /><div className="brand-mark"><img src={bridgeIcon} alt="" /></div><strong>Bridge</strong></div>}
@@ -1822,14 +1795,6 @@ function App() {
                         toggle: era => setEras({ [era.id]: !eraIsOpen(era) }), rules: historyDoc?.doc.current_strategy?.rules } : undefined} />
                     {!thread?.chapters.length && !thread?.from && <p className="chat-start-hint">Ask a question or describe a change below. It continues from <b>{startingPoint}</b>.</p>}
                   </> : <div className="bridge-chat-empty"><h2>What are you working on?</h2><p>Messages about the same task are grouped together with a short summary, so the history stays easy to read and easy to revert.</p></div>}
-                  {graph.projects.some(project => project.id === checkpointProject && project.local_replay) && replayReply?.workspace === graph.id && replayReply.project === checkpointProject && replayReply.thread === thread?.id && <div className="bot-replay-exchange" aria-live="polite">
-                    <div className="bubble you"><PromptText text={replayReply.prompt} /></div>
-                    {replayReply.spec && replayReply.result
-                      ? <ReplayReply spec={replayReply.spec} result={replayReply.result}
-                          open={() => setReplayPage({ url: replayReply.result!.url, day: replayReply.spec!.day })}
-                          save={() => recordProgress(undefined, { spec: replayReply.spec!, result: replayReply.result! })} />
-                      : <div className="bubble ai">{replayReply.error}</div>}
-                  </div>}
                 </ConversationScroll>
               </div>}
               <div className="bridge-chat-composer">
@@ -1846,7 +1811,7 @@ function App() {
                 <div className="working-version" hidden={searching || overviewVisible}>Working from <strong title={thread?.commit ?? thread?.base}>{thread?.commit ? `Local draft · ${thread.commit.slice(0, 8)}` : thread?.base ? `Checkpoint ${thread.base.slice(0, 8)}` : startingPoint}</strong>
                   {evidence && <button type="button" className="button subtle" onClick={() => setChatEvidence(undefined)} aria-label={`Remove attached history: ${evidence.title}`}>{evidence.title} ×</button>}
                 </div>
-                <Composer ref={composerInput} options={options} target={target} choose={chooseAi} hasConversation={Boolean(thread?.chapters.length)} busy={busy || threadRunning || replaying}
+                <Composer ref={composerInput} options={options} target={target} choose={chooseAi} hasConversation={Boolean(thread?.chapters.length)} busy={busy || threadRunning}
                   queueKey={`${workspace}:${thread?.id ?? ''}`} stop={threadRunning && thread ? () => { const run = agentRun(thread.workspace, thread.id, threadReplyKey(thread)); if (run) void invoke('agent_stop', { run: run.id }).catch(() => undefined) } : undefined}
                   ask={question => setAsked(question)} prefill={prefill}
                   findRelated={findRelated} matchComponent={matchDraftComponent} routeComponent={routeDraftComponent} openRelated={reference => { setAsked(''); setComponent(null); setOverviewVisible(false); openProgress(reference) }}
@@ -1873,7 +1838,7 @@ function App() {
         {syncError && graph && <div className="sync-warning" role="alert">Showing the last valid version. {syncError}</div>}
       </div>
     </main>
-    <SidePane running={threadRunning} status={visiblePrompt && graph && paneRun ? <RunProgress graph={graph} node={threadNode(visiblePrompt)} storageKey={threadReplyKey(visiblePrompt)} /> : undefined} />
+    <SidePane running={threadRunning || Boolean(graph && runningNodes(graph.id).size > 0)} status={visiblePrompt && graph && paneRun ? <RunProgress graph={graph} node={threadNode(visiblePrompt)} storageKey={threadReplyKey(visiblePrompt)} /> : undefined} />
     {popup && <><button className="popup-shade" aria-label="Dismiss menu" onClick={() => setPopup(null)} /><div className="popup" role="menu" style={{ left: popup.x, top: popup.y }}>
       {popup.items.map(item => <Fragment key={item.name}>{item.divider && <hr className="popup-divider" />}<button role="menuitem" className={item.danger ? 'danger-text' : ''} onClick={() => { setPopup(null); item.run() }}><span>{item.name}</span>{item.hint && <kbd>{item.hint}</kbd>}</button></Fragment>)}
     </div></>}

@@ -101,8 +101,10 @@ const gist = (text: string) => text.replace(boilerplate, '').replace(boilerplate
 
 /** Identify a named strategy independently of whether a turn asks, edits, or tests. */
 function strategyTopic(text: string): string | undefined {
-  if (/\b(?:OI[- ]levels?|open[- ]interest levels?|OI filters?|strike[- ]rejection|v2\.2\s+steep)\b/i.test(text)) return 'OI levels strategy'
-  if (/\bburst(?:\s*\+\s*volume|\s+strategy)\b/i.test(text)) return 'Burst strategy'
+  // A strategy named in so many words ("the breakout strategy") is the topic, whatever the turn does with it.
+  for (const [, name] of text.matchAll(/\b([a-z][\w-]{2,})\s+strateg(?:y|ies)\b/gi)) {
+    if (!/^(?:the|this|that|new|current|old|older|same|other|our|your|their|its|which|what|whole|overall|main|best|better|first|last|next|previous|different|any|each|every|one|test|testing|trading)$/i.test(name)) return `${name[0].toUpperCase()}${name.slice(1).toLowerCase()} strategy`
+  }
   return undefined
 }
 

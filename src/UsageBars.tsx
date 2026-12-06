@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react'
 interface Window { label: string; used: number; resets_at: number | null }
 interface AgentUsage { agent: string; windows: Window[]; at: number }
 
-const names: Record<string, string> = { claude: 'Claude', codex: 'Codex' }
+const names: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }
 
 function span(seconds: number) {
   const m = Math.max(0, Math.round(seconds / 60))
@@ -17,7 +17,7 @@ function span(seconds: number) {
   return `${Math.floor(h / 24)}d ${h % 24}h`
 }
 
-/** How much of each AI plan's limits is used: Claude from ThoughtWeb's own runs, Codex from its session logs. */
+/** How much of each AI plan's limits is used: Claude from Bridge's own runs, Codex from its session logs. */
 export function UsageBars() {
   const [usage, setUsage] = useState<AgentUsage[]>([])
   const [checking, setChecking] = useState(false)

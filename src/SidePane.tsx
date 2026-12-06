@@ -7,10 +7,13 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, typ
 /** Something that can open in the panel on the right: a web page, an image or chart, a page preview, or a file. */
 export type PaneItem =
   | { kind: 'web'; url: string; title?: string; opened?: number }
-  | { kind: 'image'; src: string; title: string }
-  | { kind: 'html'; url: string; title: string; /** Where the page came from, so it can be read again after the AI changes it. */ reload?: () => Promise<string> }
+  | { kind: 'image'; src: string; title: string; /** Reads the image again, for after the AI redraws it. */ reload?: () => Promise<string>; source?: Source }
+  | { kind: 'html'; url: string; title: string; /** Where the page came from, so it can be read again after the AI changes it. */ reload?: () => Promise<string>; source?: Source }
   | { kind: 'file'; workspace: string; draft: string; path: string; line?: number; end?: number; opened?: number }
   | { kind: 'text'; title: string; text: string }
+
+/** The chat file a page or chart was read from, so the panel can notice when it changes. */
+export type Source = { workspace: string; draft: string; path: string }
 
 /** The drag type for anything in Bridge that can be dropped on the panel. */
 export const paneDragType = 'application/x-bridge-pane'
@@ -31,17 +34,91 @@ let refreshes = 0
 export async function refreshPane() {
   const item = current
   if (!item) return
-  if (item.kind === 'web') { await invoke('pane_web_reload').catch(() => undefined); return }
+  if (item.kind === 'web') { await invoke('pane_web_reload').catch(() => undefined); watchWeb(); return }
   if (item.kind === 'html' && item.reload) {
     const url = await item.reload().catch(() => undefined)
     if (url && current === item) { current = { ...item, url }; changed() }
     return
   }
+  if (item.kind === 'image' && item.reload) {
+    const src = await item.reload().catch(() => undefined)
+    if (src && current === item) { current = { ...item, src }; changed() }
+    return
+  }
   refreshes++; changed()
+}
+
+/**
+ * While a chat's page, chart or file is open, the panel checks every few seconds whether it changed, whatever
+ * changed it (the AI, work from outside, an edit of your own), and shows the new version in place. Checking the
+ * file itself, rather than waiting for a run to end, also catches a change made in another chat or window.
+ */
+function sourceOf(item: PaneItem | null): Source | undefined {
+  if (!item) return undefined
+  if (item.kind === 'file') return { workspace: item.workspace, draft: item.draft, path: item.path }
+  if (item.kind === 'html' || item.kind === 'image') return item.source
+  return undefined
+}
+let lastStamp = ''
+let stampFor: PaneItem | null = null
+window.setInterval(() => {
+  if (document.hidden) return
+  const item = current
+  const source = sourceOf(item)
+  if (!item || !source) { stampFor = null; return }
+  void invoke<string>('draft_stamp', source).then(stamp => {
+    // The item may have been replaced by its own reload (same source): keep comparing against the same file.
+    const same = stampFor === item || (stampFor && JSON.stringify(sourceOf(stampFor)) === JSON.stringify(source))
+    if (current !== item) return
+    if (!same) { stampFor = item; lastStamp = stamp; return }
+    stampFor = item
+    if (stamp !== lastStamp) { lastStamp = stamp; void refreshPane() }
+  }).catch(() => undefined)
+}, 2500)
+
+/**
+ * A web page can change after the run that changed it: a deploy finishes minutes later, a dev server rebuilds.
+ * For a while after each change, the panel asks the page's server for its version every 20 seconds and reloads
+ * when it's new (at most a few times, in case the page changes on every visit).
+ */
+let watching = 0
+function watchWeb() {
+  const watch = ++watching
+  const item = current
+  let last = ''
+  let reloads = 0
+  const until = Date.now() + 15 * 60_000
+  const check = async () => {
+    if (watch !== watching || current !== item || Date.now() > until || reloads >= 3) return
+    const now = await invoke<string>('pane_web_fingerprint').catch(() => '')
+    if (watch !== watching || current !== item) return
+    if (now && last && now !== last) { reloads++; await invoke('pane_web_reload').catch(() => undefined) }
+    if (now) last = now
+    window.setTimeout(() => void check(), 20_000)
+  }
+  window.setTimeout(() => void check(), 3_000)
 }
 export function usePane() {
   useSyncExternalStore(listener => { listeners.add(listener); return () => { listeners.delete(listener) } }, () => version)
   return current
+}
+
+/**
+ * A page Bridge shows. It runs sandboxed, where the browser's own storage is blocked, so Bridge gives it a stand-in
+ * that sends each change here; Bridge keeps it with the project (page_state.rs), so typed-in edits last.
+ */
+export function PageFrame({ url, title, className = 'pane-frame' }: { url: string; title: string; className?: string }) {
+  const frame = useRef<HTMLIFrameElement>(null)
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { bridgePageState?: unknown; token?: unknown } | null
+      if (!data || event.source !== frame.current?.contentWindow || typeof data.token !== 'string' || !data.bridgePageState || typeof data.bridgePageState !== 'object') return
+      void invoke('save_page_state', { token: data.token, state: data.bridgePageState }).catch(() => undefined)
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [])
+  return <iframe ref={frame} className={className} src={url} sandbox="allow-scripts" title={title} />
 }
 
 /** Props for an element that opens in the panel: click opens it, dragging it onto the right edge does too. */
@@ -204,7 +281,7 @@ export function SidePane({ status, running }: {
       <div className="side-pane-body" key={refreshes}>
         {item.kind === 'web' ? <WebView url={item.url} opened={item.opened} hidden={dragging || resizing} />
           : item.kind === 'image' ? <div className="pane-image"><img src={item.src} alt={item.title} onLoad={grow} /></div>
-            : item.kind === 'html' ? <iframe className="pane-frame" src={item.url} sandbox="allow-scripts" title={item.title} />
+            : item.kind === 'html' ? <PageFrame url={item.url} title={item.title} />
               : item.kind === 'text' ? <CodeText text={item.text} wrap />
                 : <FileView key={`${item.draft}:${item.path}`} item={item} />}
       </div>

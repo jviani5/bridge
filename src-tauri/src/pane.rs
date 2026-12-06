@@ -109,6 +109,31 @@ pub async fn pane_web_reload(app: tauri::AppHandle) -> Result<(), String> {
     app.get_webview(LABEL).ok_or("No page is open.")?.reload().map_err(|e| e.to_string())
 }
 
+/// A fingerprint of the web page open in the panel as its server has it now, to see when a change lands there (a
+/// deploy that finishes minutes after the AI's run, a dev server that rebuilt). The server's version tags (ETag,
+/// Last-Modified) when it gives them, else the page itself with its numbers left out, so a clock or a live price in
+/// the page doesn't count as a new version. Only the panel's own page is fetched, never another address.
+#[tauri::command]
+pub async fn pane_web_fingerprint(app: tauri::AppHandle) -> Result<String, String> {
+    let url = app.get_webview(LABEL).ok_or("No page is open.")?.url().map_err(|e| e.to_string())?;
+    let url = web_url(url.as_str())?.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = std::process::Command::new("/usr/bin/curl")
+            .args(["-sS", "-L", "--max-time", "10", "--max-filesize", "5000000", "-i", "-H", "Cache-Control: no-cache", &url])
+            .output().map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err("The page didn't answer.".into()) }
+        let text = String::from_utf8_lossy(&out.stdout);
+        // With redirects, -i prints each response's headers: the last block is the page's own.
+        let (mut headers, mut body) = ("", text.as_ref());
+        while let Some((head, rest)) = body.split_once("\r\n\r\n").filter(|(h, _)| h.starts_with("HTTP/")) { headers = head; body = rest; }
+        let tags: Vec<&str> = headers.lines().filter(|l| { let l = l.to_ascii_lowercase(); l.starts_with("etag:") || l.starts_with("last-modified:") }).collect();
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        if tags.is_empty() { body.chars().filter(|c| !c.is_ascii_digit()).collect::<String>().hash(&mut hasher) } else { tags.hash(&mut hasher) }
+        Ok(format!("{:x}", hasher.finish()))
+    }).await.map_err(|e| e.to_string())?
+}
+
 /// Goes back a page inside the panel, like a browser's back button.
 #[tauri::command]
 pub async fn pane_web_back(app: tauri::AppHandle) -> Result<(), String> {
@@ -139,6 +164,21 @@ pub async fn pane_web_close(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn draft_file(workspace: String, draft: String, path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || read_draft_file(&workspace, &draft, &path)).await.map_err(|e| e.to_string())?
+}
+
+/// A short fingerprint of a chat's page, chart or file as it is now, so the panel can see that it changed (the AI
+/// edited it, work came in from outside, you edited it yourself) and show the new version without being reopened.
+#[tauri::command]
+pub async fn draft_stamp(workspace: String, draft: String, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = crate::agents::draft_visual(&workspace, &draft, &path, true)
+            .or_else(|_| crate::agents::draft_visual(&workspace, &draft, &path, false))
+            .or_else(|_| read_draft_file(&workspace, &draft, &path).map(String::into_bytes))?;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Ok(format!("{:x}", hasher.finish()))
+    }).await.map_err(|e| e.to_string())?
 }
 
 fn read_draft_file(workspace: &str, draft: &str, path: &str) -> Result<String, String> {

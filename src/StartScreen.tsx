@@ -13,9 +13,9 @@ import { ago } from './ProjectsHome'
 interface ProjectGit { exists: boolean; repository: boolean; head: string }
 interface AgentRow { id: string; platform: string; on: boolean; installed: boolean | null; signedIn?: boolean | null; signingIn?: boolean; hint?: string }
 export interface FoundTool { id: string; name: string; state: 'ready' | 'needs-agent' | 'detected'; found: string[]; hint: string }
-// Claude and Codex are the two to start with. Other tools, like Cursor, appear once ThoughtWeb finds them on this Mac.
+// Claude and Codex are the two to start with. Other tools, like Cursor, appear once Bridge finds them on this Mac.
 const starters = ['claude', 'codex']
-const platforms: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini CLI', copilot: 'GitHub Copilot' }
+const platforms: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini CLI', copilot: 'GitHub Copilot', qwen: 'Qwen Code', antigravity: 'Antigravity CLI' }
 const agentRows: AgentRow[] = starters.map(id => ({ id, platform: platforms[id], on: id === 'claude', installed: null }))
 
 

@@ -8,7 +8,7 @@
 
 <a href="https://github.com/jviani5/bridge/releases/latest/download/Bridge.dmg"><img src="https://img.shields.io/badge/Download%20for%20Mac-Apple%20silicon-111111?style=for-the-badge&logo=apple&logoColor=white" alt="Download Bridge for Mac" height="44"></a>
 
-<sub>Free · macOS on Apple silicon · Works with Claude Code, Codex, Gemini CLI, Cursor and GitHub Copilot CLI · <a href="https://github.com/jviani5/bridge/issues/new?template=feedback.yml">Send feedback</a></sub>
+<sub>Free and open source · macOS on Apple silicon · Works with Claude Code, Codex, Antigravity CLI, Cursor and GitHub Copilot CLI · <a href="https://github.com/jviani5/bridge/issues/new?template=feedback.yml">Send feedback</a></sub>
 
 <br><br>
 
@@ -36,7 +36,7 @@
 2. Open it. The first time, macOS can't check it yet: go to **System Settings → Privacy & Security** and click **Open Anyway**.
 3. Follow the setup. Bridge walks you through **Ollama** (the free local AI) and **GitHub** (backups). Try the sample project, or start your own.
 
-You'll need one AI coding tool signed in: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), [Gemini CLI](https://geminicli.com/docs/get-started/installation/), [Cursor](https://cursor.com) or [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli). No Xcode needed.
+You'll need one AI coding tool signed in: [Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), [Antigravity CLI](https://antigravity.google), [Cursor](https://cursor.com) or [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli). No Xcode needed.
 
 <details>
 <summary>More screenshots</summary>
@@ -75,5 +75,7 @@ Checks: `npm run build` and `cargo test --manifest-path src-tauri/Cargo.toml`.
 </details>
 
 ---
+
+Bridge is open source under the [MIT License](LICENSE). Issues and pull requests are welcome.
 
 **Tried Bridge?** [Share feedback or report a bug →](https://github.com/jviani5/bridge/issues/new?template=feedback.yml)

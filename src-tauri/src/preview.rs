@@ -285,7 +285,7 @@ pub struct LiveRun {
 }
 
 /// macOS sandbox profile for runs: everything a script normally does, except reaching the network,
-/// so a backtest can never contact a broker, a cloud service, or a data API.
+/// so a run can never contact a paid API, a cloud service, or anything else online.
 const NO_NETWORK: &str = "(version 1)(allow default)(deny network*)";
 
 /// Makes the project's ignored data reachable from a version's checkout or an AI's working copy, so its
@@ -507,52 +507,13 @@ fn replay_pages() -> &'static Mutex<Vec<(String, Vec<u8>)>> {
     REPLAYS.get_or_init(Default::default)
 }
 
-#[derive(serde::Deserialize, Serialize)]
-pub struct BotReplay {
-    #[serde(skip_serializing)]
-    html: String,
-    #[serde(default)]
-    url: String,
-    latest: u32,
-    fingerprint: String,
-    flagged: u32,
-    added: u32,
-    removed: u32,
-}
+fn serve_visual(html: Vec<u8>) -> Result<String, String> { serve_page(html, None) }
 
-#[tauri::command]
-pub async fn bot_replay(workspace: String, project: String, day: String, percent: f64, compare: Option<f64>) -> Result<BotReplay, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if ![Some(percent), compare].into_iter().flatten().all(|p| (0.0..=100.0).contains(&p)) {
-            return Err("Invalid Bot replay request.".into());
-        }
-        let date = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").map_err(|_| "Use a valid session date.")?;
-        let store = Store::open(thoughtweb::root().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let graph = store.load(&workspace).map_err(|e| e.to_string())?;
-        let linked = graph.projects.iter().find(|item| item.id == project && item.local_replay)
-            .ok_or("Enable the local replay adapter for this linked project first.")?;
-        let folder = store.workspace_folder(&workspace).map_err(|e| e.to_string())?;
-        let script = thoughtweb::paths::local_path(&folder, linked).join("live/bridge_replay.py");
-        if !script.is_file() { return Err("This linked project does not have a local replay adapter.".into()); }
-        let snapshot = folder.join("replay-snapshots").join(format!("{date}.json"));
-        if !snapshot.is_file() { return Err(format!("No local replay snapshot for {date} in this workspace.")); }
-        let mut command = std::process::Command::new("/usr/bin/python3");
-        command.env_clear().arg("-B").arg(&script).arg(snapshot).arg(date.to_string()).arg(percent.to_string()).arg("--bridge");
-        if let Some(prior) = compare {
-            command.arg("--compare").arg(prior.to_string());
-        }
-        let output = command.output().map_err(|e| format!("Could not run local Python: {e}"))?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().chars().take(400).collect());
-        }
-        let mut replay: BotReplay = serde_json::from_slice(&output.stdout).map_err(|_| "The replay returned invalid chart data.")?;
-        replay.url = serve_visual(std::mem::take(&mut replay.html).into_bytes())?;
-        Ok(replay)
-    }).await.map_err(|e| e.to_string())?
-}
-
-fn serve_visual(html: Vec<u8>) -> Result<String, String> {
-    let key = format!("/replay-{}", uuid::Uuid::new_v4());
+/// Serves a page with Bridge's stand-in storage; `page` (workspace, file path) keeps its edits between visits.
+fn serve_page(html: Vec<u8>, page: Option<(&str, &str)>) -> Result<String, String> {
+    let token = uuid::Uuid::new_v4().to_string();
+    let html = crate::page_state::with_storage(html, page, &token);
+    let key = format!("/replay-{token}");
     let url = format!("http://127.0.0.1:{}{key}", port()?);
     let mut pages = replay_pages().lock().unwrap();
     if pages.len() >= 8 {
@@ -571,7 +532,7 @@ fn evidence_dir(workspace: &str) -> Result<PathBuf, String> {
 
 #[tauri::command]
 pub fn draft_visual_preview(workspace: String, draft: String, path: String) -> Result<String, String> {
-    serve_visual(crate::agents::draft_visual(&workspace, &draft, &path, true)?)
+    serve_page(crate::agents::draft_visual(&workspace, &draft, &path, true)?, Some((&workspace, &path)))
 }
 
 #[tauri::command]

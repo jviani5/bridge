@@ -105,6 +105,8 @@ fn attach(dir: &Path, name: &str) -> Result<(), String> {
 /// The repository must be empty or share this project's history: Bridge never mixes two unrelated projects
 /// (and puts its work into main afterwards). If it would, the project's remote is left exactly as it was.
 fn attach_url(dir: &Path, url: &str, name: &str) -> Result<(), String> {
+    // A folder linked without Git yet: start its repository with the folder as it is, as a new project's first version.
+    if git(dir, &["rev-parse", "--git-dir"]).is_err() { crate::project::baseline(dir)?; }
     let before = git(dir, &["remote", "get-url", "origin"]).ok();
     if before.is_some() { git(dir, &["remote", "set-url", "origin", url])?; } else { git(dir, &["remote", "add", "origin", url])?; }
     let restore = || { let _ = match &before { Some(old) => git(dir, &["remote", "set-url", "origin", old.trim()]), None => git(dir, &["remote", "remove", "origin"]) }; };
@@ -154,6 +156,15 @@ mod tests {
         assert!(error.contains("already has different work"), "{error}");
         assert!(crate::agents::git(&sample, &["remote", "get-url", "origin"]).is_err(), "the remote is left as it was");
         assert_eq!(git(&bare, &["rev-parse", "main"]), git(&real, &["rev-parse", "HEAD"]), "nothing was pushed");
+        // A folder that isn't a Git repository yet gets one first, then connects.
+        let plain = root.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::write(plain.join("notes.md"), "x").unwrap();
+        let fresh = root.path().join("fresh.git");
+        git(root.path(), &["init", "-q", "--bare", fresh.to_str().unwrap()]);
+        let _ = super::attach_url(&plain, &format!("file://{}", fresh.display()), "morgan/plain");
+        assert!(crate::agents::git(&plain, &["rev-parse", "HEAD"]).is_ok(), "the folder became a repository with a first version");
+        assert_eq!(git(&plain, &["remote", "get-url", "origin"]), format!("file://{}", fresh.display()));
         // An empty repository is fine.
         let empty = root.path().join("empty.git");
         git(root.path(), &["init", "-q", "--bare", empty.to_str().unwrap()]);

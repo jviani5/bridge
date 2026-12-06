@@ -4,8 +4,8 @@ use thoughtweb::{id, new_node, paths, Edge, Graph, Metric, Project, Result, Stor
 
 #[derive(Parser)]
 #[command(
-    name = "thoughtweb",
-    about = "Read and update ThoughtWeb knowledge files"
+    name = "bridge",
+    about = "Read and update Bridge knowledge files"
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -17,7 +17,6 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Path,
-    SetupWorkspaces,
     MoveToDesktop,
     MoveOffDesktop,
     List,
@@ -183,66 +182,6 @@ fn edit(
     print_json(serde_json::json!({"id": entity, "revision": saved.revision}))
 }
 
-fn setup_workspaces(store: &Store) -> Result<()> {
-    let rows = store.list()?;
-    let exists = |name: &str| rows.iter().any(|row| row.id == name);
-    if exists("trading-bot") {
-        let mut bot = store.load("trading-bot")?;
-        if bot.name != "Bot" {
-            bot.name = "Bot".into();
-            store.save(bot, "Renamed workspace to Bot")?;
-        }
-    } else if !exists("bot") {
-        store.create("Bot".into(), Some("bot".into()))?;
-    }
-    if !exists("career-planning") {
-        store.create("Career Planning".into(), Some("career-planning".into()))?;
-    }
-    let mut cyber = if exists("cyber-projects") {
-        store.load("cyber-projects")?
-    } else {
-        store.create("Cyber Projects".into(), Some("cyber-projects".into()))?
-    };
-    let original_count = cyber.nodes.len();
-    for (index, title) in [
-        "Independent Safety Controller",
-        "Hierarchical RL for Fuzzing",
-        "Deterrence Through Identification",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if !cyber
-            .nodes
-            .iter()
-            .any(|node| node.title.eq_ignore_ascii_case(title))
-        {
-            cyber.nodes.push(new_node(
-                "project".into(),
-                title.into(),
-                title.into(),
-                String::new(),
-                index as f64 * 285.0,
-                0.0,
-            ));
-        }
-    }
-    if cyber.nodes.len() != original_count {
-        store.save(cyber, "Added Cyber Projects topics")?;
-    }
-    if !exists("advice") {
-        store.create("Advice".into(), Some("advice".into()))?;
-    }
-    if let Some(row) = rows
-        .iter()
-        .find(|row| row.id == "startup-ideas" && row.name == "Startup Ideas" && row.sample)
-    {
-        store.archive(&row.id, &row.revision)?;
-    }
-    println!("Bot, Career Planning, Cyber Projects, and Advice are ready.");
-    Ok(())
-}
-
 fn run() -> Result<()> {
     let cli = Cli::parse();
     if matches!(
@@ -278,7 +217,6 @@ fn run() -> Result<()> {
             Ok(())
         }
         Command::MoveToDesktop | Command::MoveOffDesktop => unreachable!(),
-        Command::SetupWorkspaces => setup_workspaces(&store),
         Command::List => print_json(store.list()?),
         Command::Read { workspace } => print_json(store.load(&workspace)?),
         Command::LocalPath { workspace, path } => {
@@ -579,7 +517,7 @@ fn run() -> Result<()> {
 }
 fn main() {
     if let Err(error) = run() {
-        eprintln!("ThoughtWeb: {error}");
+        eprintln!("Bridge: {error}");
         std::process::exit(1);
     }
 }

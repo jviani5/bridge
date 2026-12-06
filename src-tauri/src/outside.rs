@@ -205,6 +205,10 @@ fn changed_files(dir: &Path) -> Vec<String> {
 fn unpushed(dir: &Path) -> usize {
     // A project that isn't on GitHub has nothing waiting to go there.
     if !has_github_remote(dir) { return 0 }
+    // Commits the upload rules keep on this Mac (a secret, a data file) can't go either: asking at every launch to
+    // bring them in would only fail the same way again. A file over 5 MB is different: bringing the work in takes it
+    // out of the commits (`drop_bulky_from`), so that still counts.
+    if crate::agents::check_github_upload(dir, "HEAD").is_err_and(|e| !e.contains("over 5 MB")) { return 0 }
     git(dir, &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"]).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0)
 }
 
@@ -254,6 +258,7 @@ pub async fn outside_state(workspace: String, project: String) -> Result<Outside
         let dir = crate::publish::project_dir(&workspace, &project)?;
         if !dir.join(".git").exists() { return Err("Not a Git folder.".into()) }
         let after = since(&dir);
+        crate::project::keep_bulky_local(&dir);
         let allowed = conversations_allowed(&dir);
         let mut turns = if allowed { hide_turn_secrets([claude_turns(&dir, after), codex_turns(&dir, after)].concat()) } else { vec![] };
         turns.sort_by(|a, b| a.at.cmp(&b.at));
@@ -277,6 +282,7 @@ pub async fn update_from_outside(workspace: String, project: String, shared: Opt
         let mut notes = Vec::new();
         ensure_conventions(&dir)?;
         // Commit what changed, leaving out anything that looks like a secret.
+        crate::project::keep_bulky_local(&dir);
         let files = changed_files(&dir);
         if !files.is_empty() {
             git(&dir, &["add", "-A"])?;
@@ -292,6 +298,24 @@ pub async fn update_from_outside(workspace: String, project: String, shared: Opt
                 format!("Work from outside Bridge: {}", files.iter().take(3).map(|f| f.rsplit('/').next().unwrap_or(f)).collect::<Vec<_>>().join(", ")) };
             git(&dir, &["commit", "-q", "-m", &message])
                 .or_else(|_| git(&dir, &["-c", "user.name=Bridge", "-c", "user.email=bridge@localhost", "commit", "-q", "-m", &message]))?;
+            }
+        }
+        // Files over 5 MB and bulky folders in commits not on GitHub yet (committed outside Bridge, or before this
+        // check existed) would block this backup and every one after it: they leave the commits and stay on this Mac.
+        // Never when GitHub may already have this history: with no uploaded commit known here, only an empty repository.
+        if has_github_remote(&dir) {
+            let base = crate::project::last_uploaded(&dir);
+            let empty_remote = || {
+                let mut args = github_credentials();
+                args.extend(["ls-remote".into(), "--heads".into(), "origin".into()]);
+                git(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>()).is_ok_and(|heads| heads.trim().is_empty())
+            };
+            if base.is_some() || empty_remote() {
+                let before = git(&dir, &["rev-parse", "HEAD"]).unwrap_or_default().trim().to_string();
+                let dropped = crate::project::drop_bulky_from(&dir, base.as_deref());
+                if !dropped.is_empty() { crate::project::follow_rewrite(&dir, &before); }
+                if !dropped.is_empty() { notes.push(format!("Too big to back up, so kept on this Mac only: {}.",
+                    dropped.iter().take(3).map(|p| p.trim_end_matches('/')).collect::<Vec<_>>().join(", "))) }
             }
         }
         let mut commit = git(&dir, &["rev-parse", "HEAD"])?.trim().to_string();

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { VersionBuckets, type HistoryVersion } from './VersionBuckets'
 import type { VisualSource } from './ChatReply'
-import type { ReplaySpec } from './BotReplay'
 import { BookPlus } from 'lucide-react'
 import { embedNow, localModelReady, similarity, useLocalModel } from './localModel'
 
@@ -17,7 +16,6 @@ export interface ProgressRecord {
   source?: string
   version?: string
   visual?: { id: string; name: string; html: boolean; era?: string; eraName?: string; checkpoint?: string }
-  replay?: ReplaySpec & { fingerprint: string }
   /** The version it most likely belongs to, shown in Unfiled until it's filed. */
   suggested?: string
 }
@@ -115,7 +113,7 @@ export function Progress({ workspace, project = '', records, selected, open, rec
         {entry.outcome && <p><b>Result</b> · {entry.outcome}</p>}
         {entry.decision && <p><b>Decision</b> · {entry.decision}</p>}
         <div className="progress-evidence-actions">
-          {(entry.source || entry.replay || entry.visual) && <button className="button subtle" onClick={() => open(entry.visual ? `visual:${entry.id}` : entry.source ?? `replay:${entry.id}`)}>Open evidence</button>}
+          {(entry.source || entry.visual) && <button className="button subtle" onClick={() => open(entry.visual ? `visual:${entry.id}` : entry.source!)}>Open evidence</button>}
           <button className="button subtle" onClick={() => useInChat(entry)}>Use in chat</button>
         </div>
       </details>

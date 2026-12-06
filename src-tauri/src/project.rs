@@ -1,4 +1,4 @@
-//! Inspects and prepares a project folder so ThoughtWeb can track its versions with Git.
+//! Inspects and prepares a project folder so Bridge can track its versions with Git.
 use crate::agents::git;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,161 @@ pub fn inspect(path: &Path) -> ProjectGit {
     ProjectGit { exists: true, repository, head }
 }
 
+/// Biggest file Bridge commits: GitHub backups refuse anything over this (see `check_github_upload`).
+const FILE_LIMIT: u64 = 5 * 1024 * 1024;
+
+/// Files over 5 MB, and folders too big to back up (a tool's whole install, a cache), stay on this Mac: before Bridge
+/// commits, they go in Git's local ignore list (.git/info/exclude, which is never committed or pushed). One of them in
+/// a commit would block every backup after it. For example, a 1 GB tool install committed with a project.
+/// A folder bigger than this in all is a tool's install, a cache or a data dump, not something to back up.
+const FOLDER_LIMIT: u64 = 200 * 1024 * 1024;
+/// Folders tools fill and rebuild on their own: never worth backing up, whatever their size.
+const GENERATED: [&str; 13] = ["node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".next", ".nuxt", ".gradle", ".tox", ".parcel-cache", ".turbo"];
+fn generated(path: &str) -> bool { path.trim_end_matches('/').rsplit('/').next().is_some_and(|name| GENERATED.contains(&name)) }
+
+pub(crate) fn keep_bulky_local(dir: &Path) {
+    // Walking stops here: past this many files a folder is far too big to be anything but generated.
+    const DIR_FILES: usize = 50_000;
+    let Ok(status) = git(dir, &["status", "--porcelain", "-z", "--untracked-files=normal"]) else { return };
+    let mut skip: Vec<String> = Vec::new();
+    for path in status.split('\0').filter_map(|entry| entry.strip_prefix("?? ")) {
+        let full = dir.join(path);
+        if path.ends_with('/') && generated(path) { skip.push(path.to_string()) } else if path.ends_with('/') {
+            let (mut files, mut bytes, mut big, mut inner) = (0usize, 0u64, Vec::new(), Vec::new());
+            let mut stack = vec![full];
+            'walk: while let Some(folder) = stack.pop() {
+                for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                    let Ok(meta) = entry.metadata() else { continue };
+                    if meta.is_dir() {
+                        // node_modules inside a new folder: that one stays local, the rest is looked at.
+                        if generated(&entry.file_name().to_string_lossy()) { inner.push(entry.path()) } else { stack.push(entry.path()) }
+                        continue
+                    }
+                    files += 1;
+                    bytes += meta.len();
+                    if meta.len() > FILE_LIMIT { big.push(entry.path()) }
+                    if files > DIR_FILES || bytes > FOLDER_LIMIT { break 'walk }
+                }
+            }
+            if files > DIR_FILES || bytes > FOLDER_LIMIT { skip.push(path.to_string()) }
+            else {
+                skip.extend(big.iter().filter_map(|b| b.strip_prefix(dir).ok()).map(|p| p.to_string_lossy().into_owned()));
+                skip.extend(inner.iter().filter_map(|b| b.strip_prefix(dir).ok()).map(|p| format!("{}/", p.to_string_lossy())));
+            }
+        } else if std::fs::metadata(&full).is_ok_and(|m| m.len() > FILE_LIMIT) {
+            skip.push(path.to_string())
+        }
+    }
+    stay_local(dir, &skip);
+}
+
+/// Adds paths (relative to the project's top folder) to Git's local ignore list, .git/info/exclude.
+fn stay_local(dir: &Path, skip: &[String]) {
+    if skip.is_empty() { return }
+    let Ok(exclude) = git(dir, &["rev-parse", "--git-path", "info/exclude"]) else { return };
+    let exclude = dir.join(exclude.trim());
+    let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !text.contains("# Bridge: too big to back up") { text.push_str("\n# Bridge: too big to back up, so kept on this Mac only\n") }
+    for path in skip {
+        let path = path.trim_end_matches('/');
+        // Anchored to the project's top folder, with glob characters escaped so the pattern means just this path.
+        let line = format!("/{}", path.chars().map(|c| if "*?[\\".contains(c) { format!("\\{c}") } else { c.to_string() }).collect::<String>());
+        if !text.lines().any(|l| l == line) { text.push_str(&line); text.push('\n'); }
+    }
+    if let Some(parent) = exclude.parent() { let _ = std::fs::create_dir_all(parent); }
+    let _ = std::fs::write(&exclude, text);
+}
+
+/// Takes files over 5 MB out of commits that were never uploaded (`base..HEAD`, or all of history when `base` is
+/// None), so they stop blocking every backup after them. The files stay on disk and in the local ignore list; the
+/// commits become one, keeping their messages. Commits already on GitHub are never touched, and a range with merges is
+/// left as it is. Returns the paths taken out. Covers what `keep_bulky_local` can't: a big file an AI or the person
+/// committed themselves, and a tracked file that grew past the limit.
+pub(crate) fn drop_bulky_from(dir: &Path, base: Option<&str>) -> Vec<String> {
+    let range: Vec<String> = match base { Some(base) => vec!["HEAD".into(), "--not".into(), base.into()], None => vec!["HEAD".into()] };
+    let args = |first: &[&str]| first.iter().map(|s| s.to_string()).chain(range.iter().cloned()).collect::<Vec<_>>();
+    let run = |a: Vec<String>| git(dir, &a.iter().map(String::as_str).collect::<Vec<_>>());
+    if !run(args(&["rev-list", "--merges"])).unwrap_or_default().trim().is_empty() { return vec![] }
+    // Something in the range already on GitHub (an AI pushed it itself): rewriting would split the history.
+    let count = |extra: &[&str]| run({ let mut a = args(&["rev-list", "--count"]); a.extend(extra.iter().map(|s| s.to_string())); a }).ok().and_then(|n| n.trim().parse::<usize>().ok());
+    if count(&[]) != count(&["--remotes=origin"]) { return vec![] }
+    // Every file version the range added, with its size.
+    let objects = run(args(&["rev-list", "--objects", "--no-object-names"])).unwrap_or_default();
+    let named = run(args(&["rev-list", "--objects"])).unwrap_or_default();
+    let mut check = match std::process::Command::new("git").arg("-C").arg(dir).args(["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn() { Ok(c) => c, Err(_) => return vec![] };
+    let input = objects;
+    let mut stdin = check.stdin.take();
+    let writer = std::thread::spawn(move || { if let Some(s) = stdin.as_mut() { let _ = std::io::Write::write_all(s, input.as_bytes()); } });
+    let Ok(out) = check.wait_with_output() else { return vec![] };
+    let _ = writer.join();
+    let big: std::collections::HashSet<String> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+        let mut f = l.split(' ');
+        let (sha, kind, size) = (f.next()?, f.next()?, f.next()?.parse::<u64>().ok()?);
+        (kind == "blob" && size > FILE_LIMIT).then(|| sha.to_string())
+    }).collect();
+    let mut paths: Vec<String> = named.lines().filter_map(|l| l.split_once(' ')).filter(|(sha, _)| big.contains(*sha)).map(|(_, p)| p.to_string()).collect();
+    // Whole folders the range added that are too big in all (a tool's install) or generated (node_modules): the
+    // shallowest such folder goes, with everything in it.
+    let mut folders: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for line in git(dir, &["ls-tree", "-r", "-l", "-z", "HEAD"]).unwrap_or_default().split('\0') {
+        let Some((meta, path)) = line.split_once('\t') else { continue };
+        let size = meta.split_whitespace().nth(3).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+        let mut at = 0;
+        while let Some(i) = path[at..].find('/') { at += i + 1; *folders.entry(path[..at].to_string()).or_default() += size; }
+    }
+    let mut dropped_folders: Vec<String> = Vec::new();
+    for (folder, bytes) in &folders {
+        if dropped_folders.iter().any(|d| folder.starts_with(d.as_str())) || !(*bytes > FOLDER_LIMIT || generated(folder)) { continue }
+        // Only a folder that is new in the range: one already on GitHub stays as it is.
+        let existed = base.is_some_and(|base| git(dir, &["cat-file", "-e", &format!("{base}:{}", folder.trim_end_matches('/'))]).is_ok());
+        if !existed { dropped_folders.push(folder.clone()) }
+    }
+    paths.retain(|p| !dropped_folders.iter().any(|d| p.starts_with(d.as_str())));
+    paths.extend(dropped_folders);
+    paths.sort(); paths.dedup();
+    if paths.is_empty() { return vec![] }
+    let messages = run({ let mut a = args(&["log", "--reverse", "--format=%B"]); a.insert(1, "--no-merges".into()); a }).unwrap_or_default();
+    let subjects = run(args(&["log", "--reverse", "--format=%s"])).unwrap_or_default();
+    let message = if subjects.lines().count() <= 1 { messages.trim().to_string() } else {
+        format!("{}\n\n{}", subjects.lines().last().unwrap_or("Work kept together"), subjects.lines().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n")) };
+    let message = if message.is_empty() { "Work from this Mac".to_string() } else { message };
+    stay_local(dir, &paths);
+    let reset = match base { Some(base) => git(dir, &["reset", "-q", "--soft", base]), None => git(dir, &["update-ref", "-d", "HEAD"]) };
+    if reset.is_err() { return vec![] }
+    let mut rm = vec!["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"];
+    rm.extend(paths.iter().map(String::as_str));
+    let _ = git(dir, &rm);
+    let commit = ["commit", "-q", "--no-verify", "--allow-empty", "-m", message.as_str()];
+    let _ = git(dir, &commit).or_else(|_| { let mut named = vec!["-c", "user.name=Bridge", "-c", "user.email=bridge@localhost"]; named.extend(commit); git(dir, &named) });
+    paths
+}
+
+/// After `drop_bulky_from` rewrote `old` into the current HEAD: chat drafts that were exactly at `old` (no work of
+/// their own yet) move to the new commit too, so they don't keep the big files and can join this work again. Their
+/// working folders are Bridge's own copies; one with uncommitted changes is left as it is.
+pub(crate) fn follow_rewrite(dir: &Path, old: &str) {
+    let Ok(new) = git(dir, &["rev-parse", "HEAD"]) else { return };
+    let new = new.trim();
+    if old.is_empty() || old == new { return }
+    let folders: Vec<(String, String)> = git(dir, &["worktree", "list", "--porcelain"]).unwrap_or_default().split("\n\n")
+        .filter_map(|block| { let path = block.lines().find_map(|l| l.strip_prefix("worktree "))?; let branch = block.lines().find_map(|l| l.strip_prefix("branch refs/heads/"))?; Some((branch.to_string(), path.to_string())) }).collect();
+    for branch in git(dir, &["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/draft/"]).unwrap_or_default().lines() {
+        let Some((name, at)) = branch.split_once(' ') else { continue };
+        if at != old { continue }
+        match folders.iter().find(|(b, _)| b == name) {
+            Some((_, folder)) => { if git(Path::new(folder), &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty()) { let _ = git(Path::new(folder), &["reset", "-q", "--keep", new]); } }
+            None => { let _ = git(dir, &["branch", "-f", name, new]); }
+        }
+    }
+}
+
+/// The commit just before the oldest one not on GitHub yet, or None when nothing of this branch is there.
+pub(crate) fn last_uploaded(dir: &Path) -> Option<String> {
+    let oldest = git(dir, &["rev-list", "--reverse", "HEAD", "--not", "--remotes=origin"]).ok()?.lines().next()?.trim().to_string();
+    git(dir, &["rev-parse", "--verify", "--quiet", &format!("{oldest}^")]).ok().map(|s| s.trim().to_string())
+}
+
 /// Starts a repository if needed and commits the folder as it is, so it becomes the first version.
 pub fn baseline(path: &Path) -> Result<ProjectGit, String> {
     let state = inspect(path);
@@ -35,10 +190,11 @@ pub fn baseline(path: &Path) -> Result<ProjectGit, String> {
         git(path, &["init", "-q", "-b", "main"])?;
     }
     if state.head.is_empty() || !git(path, &["status", "--porcelain"])?.is_empty() {
+        keep_bulky_local(path);
         git(path, &["add", "-A"])?;
         let commit = ["commit", "-q", "--allow-empty", "-m", "Baseline for Bridge"];
         git(path, &commit).or_else(|_| {
-            let mut named = vec!["-c", "user.name=ThoughtWeb", "-c", "user.email=thoughtweb@localhost"];
+            let mut named = vec!["-c", "user.name=Bridge", "-c", "user.email=bridge@localhost"];
             named.extend(commit);
             git(path, &named)
         })?;
@@ -303,6 +459,76 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), "# Study Planner!\n\nPlans study sessions.\n");
         assert!(create_folder(parent.path(), "Study Planner", "").is_err(), "won't overwrite a folder with files");
         assert_eq!(folder_name("  My  App 2 "), "my-app-2");
+    }
+
+    #[test]
+    fn keeps_big_files_and_tool_installs_out_of_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "x").unwrap();
+        std::fs::write(dir.path().join("results [big].json"), vec![b'x'; 6 * 1024 * 1024]).unwrap();
+        std::fs::create_dir_all(dir.path().join("tool/lib")).unwrap();
+        // A sparse file: 300 MB on paper, so the folder is too big in all, without writing it out.
+        std::fs::File::create(dir.path().join("tool/lib/install.dat")).unwrap().set_len(300 * 1024 * 1024).unwrap();
+        for i in 0..20 { std::fs::write(dir.path().join(format!("tool/lib/{i}.txt")), "x").unwrap(); }
+        std::fs::create_dir_all(dir.path().join("web/node_modules/pkg")).unwrap();
+        std::fs::write(dir.path().join("web/node_modules/pkg/index.js"), "x").unwrap();
+        std::fs::write(dir.path().join("web/app.js"), "x").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/app.py"), "print(1)").unwrap();
+        std::fs::write(dir.path().join("src/model.bin"), vec![b'x'; 6 * 1024 * 1024]).unwrap();
+        baseline(dir.path()).unwrap();
+        let files = git(dir.path(), &["ls-files"]).unwrap();
+        assert!(files.contains("notes.md") && files.contains("src/app.py"), "{files}");
+        assert!(!files.contains("results") && !files.contains("tool/") && !files.contains("model.bin") && !files.contains("node_modules"), "{files}");
+        assert!(files.contains("web/app.js"), "{files}");
+        assert!(dir.path().join("tool/lib/1.txt").exists() && dir.path().join("src/model.bin").exists(), "nothing is deleted");
+        let status = git(dir.path(), &["status", "--porcelain"]).unwrap();
+        assert!(status.is_empty(), "the skipped files don't show as changes forever: {status}");
+    }
+
+    #[test]
+    fn takes_big_files_out_of_commits_not_yet_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("a.txt"), "a").unwrap();
+        baseline(d).unwrap();
+        let first = git(d, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        // Committed by hand, so the commit-time check never saw them: one new, one tracked file grown past the limit.
+        std::fs::write(d.join("a.txt"), vec![b'x'; 6 * 1024 * 1024]).unwrap();
+        std::fs::create_dir_all(d.join("cache")).unwrap();
+        std::fs::write(d.join("cache/db.bin"), vec![b'y'; 6 * 1024 * 1024]).unwrap();
+        std::fs::write(d.join("b.txt"), "b").unwrap();
+        let named = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        git(d, &[&named[..], &["add", "-A"][..]].concat()).unwrap();
+        git(d, &[&named[..], &["commit", "-q", "-m", "Big work"][..]].concat()).unwrap();
+        std::fs::write(d.join("c.txt"), "c").unwrap();
+        git(d, &[&named[..], &["add", "-A"][..]].concat()).unwrap();
+        git(d, &[&named[..], &["commit", "-q", "-m", "More work"][..]].concat()).unwrap();
+        let dropped = drop_bulky_from(d, Some(&first));
+        assert_eq!(dropped, vec!["a.txt".to_string(), "cache/db.bin".to_string()]);
+        let files = git(d, &["ls-files"]).unwrap();
+        assert!(files.contains("b.txt") && files.contains("c.txt") && !files.contains("db.bin") && !files.contains("a.txt"), "{files}");
+        assert_eq!(git(d, &["rev-parse", "HEAD^"]).unwrap().trim(), first, "the uploaded part of history is untouched");
+        assert!(git(d, &["log", "-1", "--format=%B"]).unwrap().contains("- Big work"));
+        assert!(git(d, &["status", "--porcelain"]).unwrap().is_empty());
+        assert_eq!(std::fs::metadata(d.join("cache/db.bin")).unwrap().len(), 6 * 1024 * 1024, "the file stays on disk");
+        assert!(drop_bulky_from(d, Some(&first)).is_empty(), "nothing left to take out");
+        // A whole history that was never uploaded (a new repository's first commit).
+        let fresh = tempfile::tempdir().unwrap();
+        let f = fresh.path();
+        git(f, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(f.join("big.bin"), vec![b'z'; 6 * 1024 * 1024]).unwrap();
+        std::fs::write(f.join("ok.txt"), "ok").unwrap();
+        std::fs::create_dir_all(f.join("app/node_modules/x")).unwrap();
+        std::fs::write(f.join("app/node_modules/x/i.js"), "x").unwrap();
+        git(f, &[&named[..], &["add", "-A"][..]].concat()).unwrap();
+        git(f, &[&named[..], &["commit", "-q", "-m", "Baseline"][..]].concat()).unwrap();
+        let old = git(f, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        git(f, &["branch", "draft/abc"]).unwrap();
+        assert_eq!(drop_bulky_from(f, None), vec!["app/node_modules/".to_string(), "big.bin".to_string()]);
+        follow_rewrite(f, &old);
+        assert_eq!(git(f, &["rev-parse", "draft/abc"]).unwrap(), git(f, &["rev-parse", "HEAD"]).unwrap(), "a draft with no work of its own follows");
+        assert_eq!(git(f, &["ls-files"]).unwrap().trim(), "ok.txt");
     }
 
     #[test]

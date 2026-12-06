@@ -26,7 +26,7 @@ export interface KnowledgeNode {
   metrics?: Metric[]
 }
 export interface Relationship { id: string; source: string; target: string; label: string; bend?: { x: number; y: number } }
-export interface Project { id: string; name: string; path: string; repository: string; index_files?: boolean; share_chat_context?: boolean; local_replay?: boolean }
+export interface Project { id: string; name: string; path: string; repository: string; index_files?: boolean; share_chat_context?: boolean }
 export type Layout = 'hierarchical' | 'network' | 'timeline'
 export interface Graph {
   id: string

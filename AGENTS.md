@@ -17,7 +17,7 @@ Bridge isn't notarized by Apple yet, so macOS blocks the first open. Tell the pe
 Then tell them what Bridge's start screen will ask for, so nothing is a surprise:
 
 - **Git**, if it's missing: Bridge offers Apple's free command line tools. Xcode isn't needed.
-- **An AI coding tool** signed in once: Claude Code, Codex, Gemini CLI, Cursor or GitHub Copilot CLI.
+- **An AI coding tool** signed in once: Claude Code, Codex, Antigravity CLI, Cursor or GitHub Copilot CLI.
 - **Ollama** (optional, free) for the local AI that writes the overview and answers questions. Bridge links to the download and fetches its two models with progress shown.
 - **GitHub CLI** (optional) for automatic backups. Bridge's "Not on GitHub" button walks through signing in and connecting a repository.
 

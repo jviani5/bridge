@@ -17,6 +17,7 @@ mod checkpoints;
 mod cache;
 mod models;
 mod preview;
+mod page_state;
 mod project;
 mod usage;
 
@@ -212,7 +213,7 @@ fn main() {
             agents::pasted_image,
             pane::pane_web_open,
             pane::pane_web_bounds,
-            pane::pane_web_url, pane::pane_web_reload, pane::pane_web_back,
+            pane::pane_web_url, pane::pane_web_reload, pane::pane_web_fingerprint, pane::draft_stamp, pane::pane_web_back,
             pane::pane_web_close,
             pane::draft_file,
             agents::draft_image,
@@ -220,8 +221,8 @@ fn main() {
             agents::revert_to,
             agents::restore_files,
             preview::version_preview,
-            preview::bot_replay,
             preview::draft_visual_preview,
+            page_state::save_page_state,
             preview::save_visual_evidence,
             preview::open_visual_evidence,
             preview::version_run,

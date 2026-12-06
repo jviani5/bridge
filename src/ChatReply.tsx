@@ -65,7 +65,11 @@ function ChatImage({ workspace, draft, source, alt }: { workspace: string; draft
 
   if (!image || unavailable) return <span className="chat-visual chat-image-status">{alt ? `${alt} · ` : ''}{unavailable ? 'Image unavailable' : 'Loading image…'}</span>
   const file: VisualSource = { draft, path: image.path, html: false, name: image.path.split('/').at(-1) || 'Visual' }
-  const pane = { kind: 'image' as const, src: image.paneUrl, title: alt || file.name }
+  // The panel reads the image again after a run, so a chart the AI redrew shows its new version.
+  const pane = { kind: 'image' as const, src: image.paneUrl, title: alt || file.name, reload: async () => {
+    const bytes = await invoke<ArrayBuffer>('draft_image', { workspace, draft, path: image.path })
+    return URL.createObjectURL(new Blob([bytes], { type: visualMime(image.path) }))
+  }, source: { workspace, draft, path: image.path } }
   return <span className="visual-output"><img className="chat-visual clickable" src={image.url} width={image.width} height={image.height} alt={alt} onError={() => setUnavailable(true)}
     title="Click to open beside the chat, or drag it to the right" onClick={() => openInPane(pane)}
     draggable onDragStart={event => { event.dataTransfer.setData(visualDragType, JSON.stringify({ ...file, alt })); event.dataTransfer.setData(paneDragType, JSON.stringify(pane)); event.dataTransfer.effectAllowed = 'copy' }} />
@@ -119,6 +123,8 @@ const DraftContext = createContext<{ workspace: string; draft: string; streaming
 const chartPath = /\.(?:png|jpe?g|gif|webp|svg|html?)$/i
 const localLink = (url: string) => url.startsWith('file:///') || (!/^[a-z][a-z0-9+.-]*:/i.test(url) && !url.startsWith('//'))
 function chartMarkup(text: string) {
+  // The line Claude ends with to ask Bridge for Google Cloud downloads is for Bridge, not you.
+  text = text.replace(/^[ \t]*`?BRIDGE_NEEDS_CLOUD`?[ \t]*$/gm, '').trimEnd()
   // A link to an interactive page shows as a card on its own line, so the sentence around it doesn't wrap after it
   // (". I didn't open it…"): the punctuation right after the link goes, and the rest starts a new paragraph.
   text = text.replace(/(\[[^\]\n]+\]\((?![a-z][a-z0-9+.-]*:(?!\/\/\/))[^)\s]+\.html?\))[.,;:]?[ \t]*/gi, '\n\n$1\n\n')

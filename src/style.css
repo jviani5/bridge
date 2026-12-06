@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* ThoughtWeb · graphite theme
+/* Bridge · graphite theme
    Neutral surfaces, hairline borders, one indigo accent, and a color per node kind. */
 :root {
   font-family: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -1425,18 +1425,15 @@ button.decision-card:hover, .decision-card-open:hover { border-color: rgba(255, 
 .working-version strong { color: var(--text); }
 .progress-evidence-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 
-.bot-replay-exchange { display: grid; gap: 12px; padding: 16px 0; }
-.bot-replay-exchange > .you { justify-self: end; }
-.bot-replay-reply p { margin: 5px 0; }
-.bot-replay-dialog {
+.visual-dialog {
   position: fixed; inset: 5vh 4vw; z-index: 110;
   display: grid; grid-template-rows: auto minmax(0, 1fr);
   color: var(--text); background: var(--panel); border: 1px solid var(--line);
   border-radius: 12px; overflow: hidden;
 }
-.bot-replay-dialog header { display: flex; align-items: center; justify-content: space-between; padding: 9px 14px; }
-.bot-replay-dialog h2 { margin: 0; font-size: 15px; }
-.bot-replay-dialog iframe { width: 100%; height: 100%; border: 0; }
+.visual-dialog header { display: flex; align-items: center; justify-content: space-between; padding: 9px 14px; }
+.visual-dialog h2 { margin: 0; font-size: 15px; }
+.visual-dialog iframe { width: 100%; height: 100%; border: 0; }
 
 .visual-output { display: block; }
 .visual-actions { display: inline-flex; flex-wrap: wrap; gap: 5px; margin-block: 5px; }
@@ -2215,6 +2212,8 @@ code.pane-link { text-decoration: none; border-bottom: 1px dotted currentColor; 
 .bridge-chat-composer .composer { flex-wrap: wrap; }
 .bridge-chat-composer .composer textarea { flex: 1 1 260px; }
 .bridge-chat-composer .composer .composer-foot { margin-left: auto; flex: 0 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; }
+.bridge-chat-composer .composer.tall textarea { flex-basis: 100%; }
+.bridge-chat-composer .composer.tall { padding-top: 8px; }
 .markdown code.pane-link, .bubble.ai .markdown code.pane-link { color: #a9acff; background: color-mix(in srgb, var(--accent) 12%, transparent); border-bottom: 1px dotted color-mix(in srgb, var(--accent) 70%, transparent); border-radius: 5px 5px 2px 2px; cursor: pointer; }
 .markdown code.pane-link:hover { background: color-mix(in srgb, var(--accent, #7c7cff) 18%, transparent); }
 .markdown a.pane-link, .bubble a.pane-link { color: #a9acff; }

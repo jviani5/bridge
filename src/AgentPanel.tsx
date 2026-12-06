@@ -16,7 +16,7 @@ export interface CompletionNotice {
   title: string
   agent: string
 }
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini', copilot: 'Copilot' }
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini', copilot: 'Copilot', qwen: 'Qwen', antigravity: 'Antigravity' }
 const noticeKey = 'thoughtweb.agent-completions.v1'
 let notices: CompletionNotice[] = []
 try { notices = JSON.parse(localStorage.getItem(noticeKey) ?? 'null') ?? [] } catch { /* Start with an empty inbox. */ }
@@ -30,7 +30,7 @@ function saveNotices(next: CompletionNotice[]) {
 export function dismissCompletion(id: string) {
   saveNotices(notices.filter(notice => notice.id !== id))
 }
-interface Run { allowed?: string[]; instruction?: string; refused?: string[]; blocked?: string; sessionOnly?: boolean; kind?: Kind; startedAt?: number; finishedAt?: number; id: string; node: string; agent: string; lines: string[]; running: boolean; status: string; reply: string; replyBlock?: { id: string; start: number }; succeeded?: boolean; commit?: string; storageKey?: string; destination?: CompletionNotice; worktree?: string }
+interface Run { allowed?: string[]; instruction?: string; refused?: string[]; blocked?: string; cloud?: boolean; sessionOnly?: boolean; kind?: Kind; startedAt?: number; finishedAt?: number; id: string; node: string; agent: string; lines: string[]; running: boolean; status: string; reply: string; replyBlock?: { id: string; start: number }; succeeded?: boolean; commit?: string; storageKey?: string; destination?: CompletionNotice; worktree?: string }
 
 // Runs outlive the inspector, so keep them in a module-level store keyed by node.
 const runs = new Map<string, Run>()
@@ -75,11 +75,11 @@ export function runningNodes(workspace: string) {
   return new Set([...runs.entries()].filter(([key, run]) => run.running && key.startsWith(`${workspace}/`)).map(([, run]) => run.node))
 }
 export const listAgents = () => invoke<AgentInfo[]>('agent_list')
-/** Every AI coding tool on this Mac, with what's missing for the ones ThoughtWeb can run. */
+/** Every AI coding tool on this Mac, with what's missing for the ones Bridge can run. */
 export const scanTools = () => invoke<{ id: string; name: string; state: 'ready' | 'needs-agent' | 'detected'; found: string[]; hint: string }[]>('agent_scan')
 /** Which agent a proposal belongs to, judged by its title. */
 export function agentFor(node: KnowledgeNode) {
-  return /codex/i.test(node.title) ? 'codex' : /cursor/i.test(node.title) ? 'cursor' : /gemini/i.test(node.title) ? 'gemini' : /copilot/i.test(node.title) ? 'copilot' : /claude/i.test(node.title) ? 'claude' : null
+  return /codex/i.test(node.title) ? 'codex' : /cursor/i.test(node.title) ? 'cursor' : /antigravity/i.test(node.title) ? 'antigravity' : /gemini/i.test(node.title) ? 'gemini' : /copilot/i.test(node.title) ? 'copilot' : /qwen/i.test(node.title) ? 'qwen' : /claude/i.test(node.title) ? 'claude' : null
 }
 
 /** Claude Code model alias implied by a label such as "Morgan · Claude Opus 5.5". */
@@ -87,7 +87,7 @@ export function modelFor(node: KnowledgeNode) {
   return agentFor(node) === 'claude' ? (/opus/i.test(node.title) ? 'opus' : /sonnet/i.test(node.title) ? 'sonnet' : /haiku/i.test(node.title) ? 'haiku' : null) : null
 }
 
-export interface RunRequest { allow?: string[]; grant?: 'network' | 'full'; workspace: string; node: KnowledgeNode; agent: string; project: string; branch: string; instruction: string; model?: string; historyIndex?: string; base?: string; context?: string; draft?: boolean; sessionOnly?: boolean; storageKey?: string; destination?: Pick<CompletionNotice, 'node' | 'title' | 'agent' | 'scope' | 'component' | 'chapter'> }
+export interface RunRequest { allow?: string[]; grant?: 'network' | 'full' | 'cloud'; workspace: string; node: KnowledgeNode; agent: string; project: string; branch: string; instruction: string; model?: string; historyIndex?: string; base?: string; context?: string; draft?: boolean; sessionOnly?: boolean; storageKey?: string; destination?: Pick<CompletionNotice, 'node' | 'title' | 'agent' | 'scope' | 'component' | 'chapter'> }
 /** Starts an agent run and tracks it so any view of the node can show its progress. */
 export async function startRun({ workspace, node, agent, project, branch, instruction, model, historyIndex, base, context, draft, sessionOnly, storageKey, destination, allow, grant }: RunRequest) {
   await wire()
@@ -131,6 +131,7 @@ function wire() {
       ...(append ? mergeReply(run, append) : {}),
       ...(refusal?.refused ? { refused: [...new Set([...(run.refused ?? []), ...refusal.refused])] } : {}),
       ...(refusal?.blocked && !run.blocked ? { blocked: refusal.blocked } : {}),
+      ...(refusal?.cloud ? { cloud: true } : {}),
       lines: text ? [...run.lines, text].slice(-400) : run.lines,
     }))
   }),
@@ -158,7 +159,11 @@ function wire() {
     // A run that finished anyway found another way: only programs worth allowing for next time still ask, and nothing re-runs.
     const exitedCleanly = payload.code === 0
     const asking = exitedCleanly ? stillRefused.filter(command => programsIn(command).length > 0) : stillRefused
-    if (ended && scope && !stoppedByYou && (asking.length || (sandboxBlock && !exitedCleanly && !ended.allowed?.length))) {
+    // Claude asked for Google Cloud downloads instead of trying them: that waits for your OK, however the run ended.
+    if (ended?.cloud && scope && !stoppedByYou) {
+      const prompt = /Latest user message:\n([\s\S]*?)(?:\n\n|$)/.exec(ended.instruction ?? '')?.[1]?.trim() ?? ''
+      saveApprovals({ ...approvals, [scope]: { agent: ended.agent, refused: [], blocked: 'Google Cloud downloads', cloud: true, prompt, at: Date.now() } })
+    } else if (ended && scope && !stoppedByYou && (asking.length || (sandboxBlock && !exitedCleanly && !ended.allowed?.length))) {
       const prompt = /Latest user message:\n([\s\S]*?)(?:\n\n|$)/.exec(ended.instruction ?? '')?.[1]?.trim() ?? ''
       saveApprovals({ ...approvals, [scope]: { agent: ended.agent, refused: asking, blocked: asking.length || !sandboxBlock ? undefined : ended.blocked, prompt, at: Date.now(), finished: exitedCleanly } })
     }
@@ -166,7 +171,7 @@ function wire() {
 }
 
 /** What an AI wasn't allowed to do in a run, waiting for your OK: Claude's refused commands, or another AI's sandbox note. */
-export type PendingApproval = { agent: string; refused: string[]; blocked?: string; prompt: string; at: number; finished?: boolean }
+export type PendingApproval = { agent: string; refused: string[]; blocked?: string; prompt: string; at: number; finished?: boolean; cloud?: boolean }
 const approvalKey = 'bridge.pending-approvals.v1'
 let approvals: Record<string, PendingApproval> = {}
 try { approvals = JSON.parse(localStorage.getItem(approvalKey) ?? 'null') ?? {} } catch { /* none waiting */ }
@@ -200,7 +205,7 @@ const routine = new Set([':', 'seq', 'basename', 'dirname', 'sort', 'uniq', 'for
 /** A command without the text of its heredocs ("cat > a.svg <<'EOF' … EOF"): that text is file contents, not commands. */
 export const withoutHeredocs = (command: string) =>
   command.replace(/(<<-?[ \t]*(['"]?)(\w+)\2)([^\n]*)\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$)/g, '$1$4')
-export function programsIn(full: string): string[] {
+export function programsIn(full: string, includeRoutine = false): string[] {
   const command = withoutHeredocs(full)
   const found: string[] = []
   // Separators inside quotes are text, not pipes: grep -E "\.(jpg|webp)" is one command.
@@ -212,11 +217,17 @@ export function programsIn(full: string): string[] {
   for (const part of parts) {
     // Shell keywords lead into the real command ("do wc -l $f" runs wc); a loop's list ("for f in a.txt b.txt") runs nothing.
     // "f=page.html; ls -l $f" sets a variable first: that part runs nothing ("export X=1" and "local x" don't either).
-    const words = part.trim().replace(/^(?:(?:do|then|else|elif|if|while|until|time|!)\s+)+/, '').replace(/^(?:\w+=(?:"[^"]*"|'[^']*'|\S*)(?:\s+|$))+/, '')
+    // A group "(which gemini; true)" or "{ …; }" runs what's inside it.
+    const words = part.trim().replace(/^[({]\s*/, '').replace(/\s*[)}]\s*$/, '').replace(/^(?:(?:do|then|else|elif|if|while|until|time|!)\s+)+/, '').replace(/^(?:\w+=(?:"[^"]*"|'[^']*'|\S*)(?:\s+|$))+/, '')
     if (!words || /^(?:for|select|case)\s/.test(words) || /^(?:export|local|readonly|declare|unset)\b/.test(words)) continue
-    const program = (/^"([^"]+)"|^'([^']+)'|^(\S+)/.exec(words) ?? []).slice(1).find(Boolean)
-    if (!program || routine.has(program) || routine.has(program.split('/').pop() ?? '') || /^[-$({]/.test(program)) continue
-    if (!found.includes(program)) found.push(program)
+    const first = (/^"([^"]+)"|^'([^']+)'|^(\S+)/.exec(words) ?? []).slice(1).find(Boolean)
+    // A wrapper runs another program: "timeout 150 gemini …" runs gemini too.
+    const wrapped = /^(?:timeout(?:\s+-\S+)*\s+\S+|nice(?:\s+-n\s*-?\d+)?|nohup|caffeinate(?:\s+-\w+)*|env(?:\s+\w+=\S*)*)\s+([^\s-][^\s]*)/.exec(words)?.[1]
+    for (const program of [first, wrapped]) {
+      if (!program || /^[-$({]/.test(program) || /[()]/.test(program)) continue
+      if (!includeRoutine && (routine.has(program) || routine.has(program.split('/').pop() ?? ''))) continue
+      if (!found.includes(program)) found.push(program)
+    }
   }
   return found
 }
@@ -232,7 +243,11 @@ export const programRule = (program: string) => `${program}:*`
 /** Codex wraps every command in a shell: "/bin/zsh -lc 'curl …'" → "curl …". */
 export const unwrapShell = (command: string) => command.trim().replace(/^(?:\/bin\/)?(?:zsh|bash|sh) -l?c (['"])([\s\S]*)\1$/, '$2')
 
-export function refusalIn(line: string, text: string): { refused?: string[]; blocked?: string } | undefined {
+export function refusalIn(line: string, text: string): { refused?: string[]; blocked?: string; cloud?: boolean } | undefined {
+  // Claude's brief has it end a reply with this line when it needs Google Cloud Storage downloads approved.
+  // Checked in the raw line too: Antigravity's reply arrives in pieces, and only its final result holds it whole.
+  // A line that quotes the brief itself ("Bridge then asks…") isn't the AI asking.
+  if ((/\bBRIDGE_NEEDS_CLOUD\b/.test(text) || /\bBRIDGE_NEEDS_CLOUD\b/.test(line)) && !/Bridge then asks the user/.test(line)) return { cloud: true }
   try {
     const event = JSON.parse(line)
     // Codex: its sandbox cuts the network off silently, so a network command that fails (often with no output) means blocked.
@@ -244,13 +259,20 @@ export function refusalIn(line: string, text: string): { refused?: string[]; blo
         || (!output.trim() && /\b(?:curl|wget|pip3? install|npm (?:install|i)\b|git (?:clone|fetch|pull|push)|brew install|https?:\/\/)/i.test(command)))
         return { blocked: `${command.slice(0, 80)} couldn't reach the internet` }
     }
+    // Antigravity: a tool step that failed for want of permission.
+    const step = event?.event === 'step_update' ? event.step_update : undefined
+    const stepError = String(step?.tool_info?.error?.message ?? '')
+    if (step?.step_type === 'tool' && /permission|denied|not allowed|approv/i.test(stepError)) {
+      const command = String(step.tool_info?.parameters?.CommandLine ?? '')
+      return command ? { refused: [command] } : { blocked: stepError.slice(0, 200) }
+    }
     if (event?.type === 'result' && Array.isArray(event.permission_denials) && event.permission_denials.length) {
       const refused = event.permission_denials.map((d: { tool_name?: string; tool_input?: { command?: string } }) => d.tool_input?.command ?? d.tool_name ?? '').filter(Boolean)
       return refused.length ? { refused } : undefined
     }
   } catch { /* not JSON */ }
   const said = text.replace(/^[→!✓]\s*/, '')
-  if (/operation not permitted|sandbox(?:ed)? (?:denied|blocked|prevent|restrict)|network access is (?:disabled|restricted|blocked)|could not resolve host|requires? (?:your )?approval|needs? (?:your )?approval|not allowed to run/i.test(said)) return { blocked: said.slice(0, 200) }
+  if (/operation not permitted|sandbox(?:ed)? (?:denied|blocked|prevent|restrict)|network access is (?:disabled|restricted|blocked)|could not resolve host|requires? (?:your )?approval|needs? (?:your )?approval|not allowed to run|permission (?:was )?denied|dangerously-skip-permissions|permissions\.allow/i.test(said)) return { blocked: said.slice(0, 200) }
   return undefined
 }
 
@@ -262,6 +284,13 @@ export function replyUpdate(line: string, readableLine: string): ReplyUpdate | u
     if (event.type === 'message' && event.role === 'assistant' && typeof event.content === 'string') {
       return { kind: event.delta === true ? 'delta' : 'snapshot', text: event.content, id: 'gemini:reply' }
     }
+    // Antigravity: the reply streams as text deltas of agent_response steps; its result carries the whole answer.
+    if (event.event === 'step_update') {
+      const step = event.step_update
+      return step?.step_type === 'agent_response' && typeof step.text_delta === 'string' && step.text_delta
+        ? { kind: 'delta', text: step.text_delta, id: `agy:${step.step_index ?? 0}` } : undefined
+    }
+    if (event.event === 'result') return typeof event.result?.response === 'string' && event.result.response ? { kind: 'result', text: event.result.response } : undefined
     if (event.type === 'stream_event') {
       const part = event.event
       if (part?.type === 'content_block_start' && part.content_block?.type === 'text') {
@@ -316,12 +345,25 @@ export function mergeReply(run: Pick<Run, 'reply' | 'replyBlock'>, incoming: Rep
 
 /** Turns Claude Code stream-json and Codex --json events into short readable lines. */
 export function readable(line: string, stream: string): string {
-  if (stream === 'stderr') return line.trim() ? `! ${line}` : ''
+  // Antigravity's progress notes on stderr aren't errors.
+  if (stream === 'stderr') return line.trim() && !/^root agent idle\b/.test(line) ? `! ${line}` : ''
   let event: any
   try { event = JSON.parse(line) } catch { return line }
   if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
     return event.message.content.map((part: any) =>
       part.type === 'text' ? part.text : part.type === 'tool_use' ? `→ ${part.name} ${summarize(part.input)}` : '').filter(Boolean).join('\n')
+  }
+  if (event.event === 'step_update') {
+    const step = event.step_update
+    if (step?.step_type !== 'tool' || (step.state !== 'DONE' && step.state !== 'ERROR')) return ''
+    const params = step.tool_info?.parameters ?? {}
+    const error = String(step.tool_info?.error?.message ?? '').split('\n')[0]
+    const target = params.CommandLine !== undefined ? { command: params.CommandLine } : { path: params.TargetFile ?? params.AbsolutePath ?? params.FilePath ?? params.Path ?? params.SearchPath ?? params.Query ?? '' }
+    return `→ ${step.tool_name ?? step.tool_info?.name ?? 'tool'} ${summarize(target)}${error ? `\n! ${error}` : ''}`
+  }
+  if (event.event === 'result') {
+    const result = event.result ?? {}
+    return result.status === 'SUCCESS' ? '✓ done' : `! ${result.error?.message ?? result.error ?? `Antigravity run ${String(result.status ?? 'failed').toLowerCase()}`}`
   }
   if (event.type === 'tool_use' && typeof event.tool_name === 'string') return `→ ${event.tool_name} ${summarize(event.parameters)}`
   if (event.type === 'result' && event.status === 'error') return `! ${event.error?.message ?? 'Gemini run failed'}`
@@ -421,6 +463,12 @@ function outcome(run: Run) {
     const reason = run.status.replace(/^Exited with .*?\.\s*/, '').trim() || run.status
     // Stopped with Esc or the stop button: your choice, not a failure. Anything sent next carries on from here.
     if (/^Stopped\.?$/.test(reason)) return { ok: false, stopped: true, text: 'Stopped by you · send a message to carry on', detail: '', took }
+    // An AI that was never signed in says so in its own words; say what to do instead.
+    const all = `${run.status}\n${run.lines.slice(-40).join('\n')}`
+    if (/Please set an Auth method|No auth type is selected|not (?:logged|signed) in|Please log ?in|authenticat(?:e|ion) required/i.test(all)) {
+      const cli = ({ gemini: 'gemini', qwen: 'qwen', antigravity: 'agy', claude: 'claude', codex: 'codex login', copilot: 'copilot', cursor: 'cursor-agent login' } as Record<string, string>)[run.agent] ?? run.agent
+      return { ok: false, text: `${AGENT_NAMES[run.agent] ?? run.agent} isn’t signed in`, detail: `Open Terminal, run ${cli} once and sign in, then send your message again.`, took }
+    }
     return { ok: false, text: /^Stopped/.test(run.status) ? 'Stopped' : 'Didn’t finish', detail: reason, took }
   }
   const notSent = /Not sent to GitHub: (.*?)(?:$| Saved to GitHub)/.exec(run.status)?.[1]

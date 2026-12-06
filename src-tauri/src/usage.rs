@@ -1,6 +1,6 @@
 //! How much of each AI plan's usage limits is used, for the bars in the sidebar.
 //!
-//! Claude Code reports its limits in every run's output (`rate_limit_event`); ThoughtWeb keeps the latest
+//! Claude Code reports its limits in every run's output (`rate_limit_event`); Bridge keeps the latest
 //! report. Codex writes its limits into its own session logs, so the newest log's last report is read,
 //! taking only the `rate_limits` object and nothing else from the log.
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,36 @@ pub fn from_codex(limits: &Value) -> Vec<Window> {
     }).collect()
 }
 
+/// The windows in `agy usage --json`: each model group's buckets, as a share used rather than remaining.
+pub fn from_antigravity(report: &Value) -> Vec<Window> {
+    let groups = report.pointer("/command/data/groups").and_then(Value::as_array).cloned().unwrap_or_default();
+    let several = groups.len() > 1;
+    groups.iter().flat_map(|group| {
+        let name = group.get("name").and_then(Value::as_str).unwrap_or("").trim_end_matches(" Models").to_string();
+        group.get("buckets").and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter_map(move |b| {
+            let remaining = b.get("remaining_fraction")?.as_f64()?;
+            let window = match b.get("window").and_then(Value::as_str).unwrap_or("") { "weekly" => "Weekly".to_string(), "daily" => "Daily".into(), other => other.replace('_', " ") };
+            Some(Window {
+                label: if several { format!("{name} {window}") } else { window },
+                used: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+                resets_at: b.get("reset_time").and_then(Value::as_str).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp()),
+            })
+        }).collect::<Vec<_>>()
+    }).collect()
+}
+
+/// Asks Antigravity CLI for its quota (it answers from Google's servers in about a second) and keeps the report.
+pub fn refresh_antigravity() {
+    let Some(agy) = crate::agents::locate("antigravity") else { return };
+    let Ok(child) = std::process::Command::new(agy).args(["usage", "--json"]).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else { return };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(child.wait_with_output()); });
+    let Ok(Ok(out)) = rx.recv_timeout(Duration::from_secs(20)) else { return };
+    let windows = serde_json::from_slice::<Value>(&out.stdout).map(|v| from_antigravity(&v)).unwrap_or_default();
+    if !windows.is_empty() { record("antigravity", windows); }
+}
+
 fn read_saved() -> Vec<AgentUsage> {
     file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
@@ -128,6 +158,10 @@ fn codex_latest() -> Option<AgentUsage> {
 #[tauri::command]
 pub async fn agent_usage() -> Vec<AgentUsage> {
     tauri::async_runtime::spawn_blocking(|| {
+        // Antigravity's numbers come from asking it; at most every 10 minutes, and after each of its runs.
+        static TRIED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let stale = read_saved().iter().find(|u| u.agent == "antigravity").is_none_or(|u| now() - u.at > 600);
+        if stale && now() - TRIED.swap(now(), std::sync::atomic::Ordering::SeqCst) > 600 { refresh_antigravity(); }
         let mut all = read_saved();
         if let Some(codex) = codex_latest() {
             if all.iter().find(|u| u.agent == "codex").is_none_or(|u| codex.at >= u.at) {
@@ -191,6 +225,16 @@ pub async fn agent_usage_check() -> Result<Vec<Window>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_antigravity_quota() {
+        let report: Value = serde_json::from_str(r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-10T17:04:34Z"}]}]}}}"#).unwrap();
+        let w = from_antigravity(&report);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].label, "Weekly");
+        assert!((w[0].used - 20.0).abs() < 0.01);
+        assert_eq!(w[0].resets_at, Some(1796922274));
+    }
 
     #[test]
     fn reads_claude_and_codex_reports() {

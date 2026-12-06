@@ -27,8 +27,9 @@ const DEFAULT_CHAT: &str = "qwen3:4b";
 const DEFAULT_EMBED: &str = "nomic-embed-text";
 fn chat_model() -> String { let m = MODELS.read().unwrap(); if m.0.is_empty() { DEFAULT_CHAT.into() } else { m.0.clone() } }
 fn embed_model() -> String { let m = MODELS.read().unwrap(); if m.1.is_empty() { DEFAULT_EMBED.into() } else { m.1.clone() } }
-/// Keeps the models in memory between prompts, so only the first call of a session waits for loading.
-const KEEP_ALIVE: &str = "30m";
+/// Keeps the models in memory between prompts, so only the first call of a session waits for loading. Short enough
+/// that an idle Bridge gives the writing model's memory (about 3 GB for qwen3:4b) back soon.
+const KEEP_ALIVE: &str = "10m";
 
 /// One context size for every writing request: Ollama reloads the model (about a second) whenever it changes.
 const CONTEXT: u32 = 6144;
@@ -47,6 +48,23 @@ fn urgent_waiting() -> bool { URGENT_RUNNING.load(Ordering::SeqCst) > 0 || now_m
 pub fn local_priority(on: bool) {
     URGENT_UNTIL.store(if on { now_ms() + 45_000 } else { 0 }, Ordering::SeqCst);
 }
+
+/// AI runs (Claude, Codex…) going on now. While one runs, background writing (labels, summaries, the overview) waits
+/// until it ends, so the local model isn't competing with it for the Mac's memory and GPU; Ask still answers at once.
+static AGENT_RUNNING: AtomicUsize = AtomicUsize::new(0);
+fn agent_busy() -> bool { AGENT_RUNNING.load(Ordering::SeqCst) > 0 }
+
+/// Held for the length of an AI run. The first run to start unloads the writing model, giving its memory back.
+pub struct AgentBusy;
+impl AgentBusy {
+    pub fn start() -> Self {
+        if AGENT_RUNNING.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::thread::spawn(|| { let _ = send("/api/generate", &json!({ "model": chat_model(), "keep_alive": 0 }), 10); });
+        }
+        AgentBusy
+    }
+}
+impl Drop for AgentBusy { fn drop(&mut self) { AGENT_RUNNING.fetch_sub(1, Ordering::SeqCst); } }
 
 struct Urgent;
 impl Urgent { fn start() -> Self { URGENT_RUNNING.fetch_add(1, Ordering::SeqCst); Urgent } }
@@ -67,18 +85,34 @@ fn post(path: &str, body: &Value, seconds: u32) -> Result<Value, String> {
     let give_up = Instant::now() + Duration::from_secs(120);
     let mut tries = 0;
     loop {
-        while urgent_waiting() && Instant::now() < give_up { std::thread::sleep(Duration::from_millis(150)); }
+        while agent_busy() || (urgent_waiting() && Instant::now() < give_up) { std::thread::sleep(Duration::from_millis(250)); }
         let mut child = spawn(path, &body, seconds)?;
         let cancelled = loop {
             match child.try_wait().map_err(|e| e.to_string())? {
                 Some(_) => break false,
-                None if tries < 3 && urgent_waiting() && Instant::now() < give_up => { let _ = child.kill(); let _ = child.wait(); break true }
+                // An AI run started: step aside until it ends, however long that takes.
+                None if agent_busy() => { let _ = child.kill(); let _ = child.wait(); break true }
+                None if tries < 3 && urgent_waiting() && Instant::now() < give_up => { let _ = child.kill(); let _ = child.wait(); tries += 1; break true }
                 None => std::thread::sleep(Duration::from_millis(100)),
             }
         };
-        if cancelled { tries += 1; continue }
+        if cancelled { continue }
         return finish(child)
     }
+}
+
+/// Record numbers a sentence or component cites: a few are enough, and a cap keeps the model from listing on and on.
+static RECORDS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| json!({ "type": "array", "maxItems": 8, "items": { "type": "integer" } }));
+
+/// A background request whose answer must be whole: one that stopped at its length limit is asked again once with
+/// twice the room, instead of failing as cut off.
+fn post_complete(body: &Value, seconds: u32) -> Result<Value, String> {
+    let reply = post("/api/chat", body, seconds)?;
+    if reply["done_reason"] != "length" { return Ok(reply) }
+    let mut body = body.clone();
+    let room = body["options"]["num_predict"].as_u64().unwrap_or(1000) * 2;
+    body["options"]["num_predict"] = json!(room);
+    post("/api/chat", &body, seconds * 2)
 }
 
 /// A request someone is waiting on (an answer): runs at once and makes background work step aside.
@@ -147,10 +181,11 @@ fn summary(text: &str) -> Result<String, String> {
 
 /// Whether a new message continues the current group of a conversation: the local model's judgment,
 /// used when the meaning is close but not clearly the same.
+/// Runs at once even during an AI run: sending a message waits on it.
 fn same_group(label: &str, prompts: &[String], message: &str) -> Result<bool, String> {
     let list: String = prompts.iter().rev().take(5).rev().map(|p| format!("- {}\n", p.chars().take(500).collect::<String>())).collect();
     let user = format!("Current group: {}\nIts messages:\n{list}\nNew message:\n{}", label.chars().take(120).collect::<String>(), message.chars().take(1500).collect::<String>());
-    let reply = post("/api/chat", &json!({
+    let reply = post_urgent("/api/chat", &json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "properties": { "same": { "type": "boolean" } }, "required": ["same"] },
         "options": { "temperature": 0, "num_predict": 40 },
@@ -170,12 +205,13 @@ pub async fn local_same_group(label: String, prompts: Vec<String>, message: Stri
 
 /// Which component a prompt is about, when meaning alone is a close call: "Use Georgia for the headings" is Design,
 /// though no word says so. Answers only with a listed name, or none for prompts that span parts or fit none.
+/// Runs at once even during an AI run: sending a message waits on it.
 fn pick_component(prompt: &str, components: &[(String, String)]) -> Result<Option<String>, String> {
     let names: Vec<&str> = components.iter().map(|(name, _)| name.as_str()).collect();
     let mut options: Vec<Value> = names.iter().map(|n| json!(n)).collect();
     options.push(json!("none"));
     let list = components.iter().map(|(name, about)| format!("- {name}: {about}")).collect::<Vec<_>>().join("\n");
-    let reply = post("/api/chat", &json!({
+    let reply = post_urgent("/api/chat", &json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "properties": { "component": { "type": "string", "enum": options } }, "required": ["component"] },
         "options": { "temperature": 0, "num_predict": 30 },
@@ -241,7 +277,7 @@ fn version_name(project: &str, title: &str, about: &str) -> Result<String, Strin
     let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
     let name = serde_json::from_str::<Value>(content).ok().and_then(|v| v["name"].as_str().map(|s| s.trim().trim_end_matches('.').to_string()))
         .ok_or("The local model didn't answer")?;
-    // Names are about what the project does, not who decided: "Morgan chose side OR peak" becomes "Side OR peak".
+    // Names are about what the project does, not who decided: "Sam chose the weekly rest day" becomes "The weekly rest day".
     let name = {
         let words: Vec<&str> = name.splitn(3, ' ').collect();
         let decided = ["chose", "picked", "decided", "kept", "dropped", "deployed", "named", "restored", "selected", "adopted"];
@@ -289,26 +325,182 @@ pub struct MapComponent { name: String, summary: String, records: Vec<usize> }
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct ProjectMap { overview: String, components: Vec<MapComponent> }
 
-/// The project's shape from its saved history: a paragraph on what it is and where it stands, and the parts it
-/// breaks into, each with the records (by number) that shaped it. Component names in the paragraph become links.
-/// Adds features from new changes to the "what it does" sentence, keeping the rest of its wording.
-fn add_features(sentence: &str, news: &[String]) -> Result<String, String> {
+/// The overview's "what it does now" sentence, written fresh from the newest records whenever new ones arrive.
+/// Projects switch strategies often, and the small model only copies a sentence it's asked to edit (a project
+/// changed its main approach and the overview kept describing the old one), so it never sees the old one.
+fn now_sentence(earlier: &str, sources: &[(String, String, String)], readme: &str) -> Result<Sentence, String> {
+    let list = numbered(sources, &meaningful(sources, 10), 240);
     let reply = post("/api/chat", &json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
-        "format": { "type": "object", "required": ["sentence"], "properties": { "sentence": { "type": "string" } } },
-        "options": { "temperature": 0, "num_predict": 200 },
+        "format": { "type": "object", "required": ["sentence", "records"], "properties": {
+            "sentence": { "type": "string", "maxLength": 420 }, "records": { "type": "array", "maxItems": 4, "items": { "type": "integer" } } } },
+        "options": { "temperature": 0, "num_predict": 300 },
         "messages": [
-            { "role": "system", "content": "You keep one sentence of a project description up to date. Reply as JSON {\"sentence\": \"...\"}. If a change adds something the project now does for its users, add it to the sentence as a short clause in the sentence's own words (like \", and sends each new candidate to Telegram\"), keeping all of its other wording. Never copy a change's title or text into the sentence. If no change adds a feature (fixes, data updates, questions, refactors), return the sentence exactly as given." },
-            { "role": "user", "content": format!("Sentence: {sentence}\n\nChanges since it was written:\n{}", news.join("\n")) },
+            { "role": "system", "content": "You write one sentence saying what a project does now and how, for someone returning to it. Reply as JSON {\"sentence\": \"...\", \"records\": [1]}. Start with \"It \". The README, or else the earlier sentence, is the project's bigger picture: carry forward every part of it that no newer record replaces (its main approach, filters and measured results), and add what the newest records make current. The README, when given, is the most current of all and wins over the earlier sentence and every record. Records come newest first, and a newer record wins over an older one: if a newer record says the project now uses a strategy, rule, model or version, describe that one, not what it replaced. Name the current strategy, rule or version and what it looks for in a few words, without restating its detailed conditions (a small slip there turns a long into a short), then the latest measured result with its numbers exactly as written, if there is one. At most 45 words. Name things in the records' own words, never name people or who confirmed something, and never Bridge, ThoughtWeb, Claude or Codex." },
+            { "role": "user", "content": // The README carries the bigger picture when there is one; shown the earlier sentence as well, the small model
+            // copies it word for word. Without a README, the earlier sentence is the bigger picture to carry forward.
+            if readme.is_empty() { format!("Earlier sentence: {earlier}\n\nRecords, newest first:\n{list}") } else { format!("{}\n\nRecords, newest first:\n{list}", readme_line(readme).trim()) } },
         ],
-    }), 60)?;
+    }), 90)?;
     let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
-    let text = serde_json::from_str::<serde_json::Value>(content).ok().and_then(|v| v["sentence"].as_str().map(str::trim).map(String::from)).unwrap_or_default();
-    // It must still be the same sentence, grown a little: never a rewrite or a paragraph.
-    let first = |t: &str| t.split_whitespace().next().unwrap_or("").to_lowercase();
-    if text.is_empty() || first(&text) != first(sentence) || text.len() > sentence.len() + 160
-        || text.matches(':').count() > sentence.matches(':').count() || text.contains("Current.") { return Err("No usable sentence".into()) }
-    Ok(text)
+    let found: Sentence = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    let text = without_attribution(found.sentence.trim());
+    let text = text.as_str();
+    if !text.starts_with("It ") || text.split_whitespace().count() < 5 || text.contains("Current.") { return Err("No usable sentence".into()) }
+    Ok(Sentence { sentence: text.to_string(), records: found.records })
+}
+
+#[derive(serde::Deserialize)]
+struct Sentence { sentence: String, records: Vec<usize> }
+
+/// The numbers (from 1) of the first `limit` records that say something: a record that only lists changed files
+/// ("Updated README.md, timeline.json") and a second copy of a record already listed (a chat and the version it
+/// made share a summary) are skipped, so they don't crowd out what the project's newest work was about.
+fn meaningful(sources: &[(String, String, String)], limit: usize) -> Vec<usize> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for (i, (_, _, text)) in sources.iter().enumerate() {
+        if out.len() == limit { break }
+        let body = ["Current. ", "Kept. ", "Replaced. ", "Ruled out. ", "Finding. "].iter().fold(text.as_str(), |t, p| t.trim_start_matches(p));
+        let words = body.split_whitespace().take(40)
+            .filter(|w| !w.contains('/') && !w.contains(".md") && !w.contains(".py") && !w.contains(".json") && !["main", "docs", ".bridge", "live"].contains(w) && w.chars().any(char::is_alphabetic))
+            .count();
+        if words < 6 { continue }
+        let key: String = body.chars().take(80).collect::<String>().to_lowercase();
+        if seen.contains(&key) { continue }
+        seen.push(key);
+        out.push(i + 1);
+    }
+    out
+}
+
+/// ", confirmed by Sam on December 6, 2026," → "": who approved something isn't part of what the project does.
+fn without_attribution(text: &str) -> String {
+    let mut out = text.to_string();
+    for lead in [", confirmed by ", ", approved by ", ", decided by ", " confirmed by ", " approved by "] {
+        while let Some(start) = out.find(lead) {
+            // The clause ends at the next comma (not one inside a date, "6, 2026") or the sentence's end.
+            let rest = &out[start + lead.len()..];
+            let bytes = rest.as_bytes();
+            let stop = (0..bytes.len()).find(|&i| match bytes[i] {
+                b',' => !(bytes.get(i + 1) == Some(&b' ') && bytes.get(i + 2).is_some_and(u8::is_ascii_digit)),
+                b'.' => bytes.get(i + 1).is_none_or(|c| *c == b' '),
+                _ => false,
+            });
+            let end = stop.map_or(out.len(), |i| start + lead.len() + i);
+            out.replace_range(start..end, "");
+        }
+    }
+    out.replace(",,", ",").replace(" ,", ",").trim().trim_end_matches(',').to_string()
+}
+
+fn readme_line(readme: &str) -> String {
+    if readme.is_empty() { String::new() } else { format!("\n\nThe project's README (the most current description, kept up to date by the project's AIs): {readme}") }
+}
+
+/// The opening of each linked project's README, as plain sentences: the AIs working on a project keep it current
+/// (a README named a new approach while its records only said "docs updated"), so the
+/// overview reads it as the most current description. Taken from the main branch, where the chats' work lands.
+fn project_readme(workspace: &str) -> String {
+    let Ok(root) = thoughtweb::root() else { return String::new() };
+    let Ok(store) = thoughtweb::Store::open(root) else { return String::new() };
+    let (Ok(graph), Ok(folder)) = (store.load(workspace), store.workspace_folder(workspace)) else { return String::new() };
+    let mut out = String::new();
+    for linked in graph.projects.iter().take(2) {
+        let dir = thoughtweb::paths::local_path(&folder, linked);
+        let main = crate::publish::main_branch(&dir);
+        // Chats' work reaches main on GitHub first and the folder's own main later: whichever is newer.
+        let newest = [format!("refs/remotes/origin/{main}"), format!("refs/heads/{main}")].into_iter()
+            .filter_map(|r| crate::agents::git(&dir, &["log", "-1", "--format=%ct", &r]).ok().and_then(|t| t.trim().parse::<i64>().ok()).map(|t| (t, r)))
+            .max().map(|(_, r)| r).unwrap_or(main);
+        let text = crate::agents::git(&dir, &["show", &format!("{newest}:README.md")]).ok()
+            .or_else(|| std::fs::read_to_string(dir.join("README.md")).ok()).unwrap_or_default();
+        out.push_str(&without_attribution(&readme_intro(&text, 900)));
+        out.push(' ');
+    }
+    out.trim().to_string()
+}
+
+/// A README's opening prose: headings, lists, code, tables and link-only lines dropped, links reduced to their text.
+fn readme_intro(text: &str, limit: usize) -> String {
+    let mut out = String::new();
+    let mut code = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("```") { code = !code; continue }
+        if code || line.is_empty() || line.starts_with(['#', '-', '*', '|', '>', '<', '!']) || line.chars().next().is_some_and(|c| c.is_ascii_digit()) { continue }
+        // [text](link) → text; bare URLs and emphasis marks go.
+        let mut plain = String::new();
+        let mut rest = line;
+        while let Some(open) = rest.find('[') {
+            let Some(mid) = rest[open..].find("](") else { break };
+            let Some(close) = rest[open + mid..].find(')') else { break };
+            plain.push_str(&rest[..open]);
+            plain.push_str(&rest[open + 1..open + mid]);
+            rest = &rest[open + mid + close + 1..];
+        }
+        plain.push_str(rest);
+        let plain = plain.replace("**", "").replace('`', "").split_whitespace().filter(|w| !w.starts_with("http")).collect::<Vec<_>>().join(" ");
+        // A line that was only links ("History · Notes") says nothing on its own.
+        if plain.split_whitespace().count() < 8 { continue }
+        if out.len() + plain.len() > limit { if out.is_empty() { out = plain.chars().take(limit).collect() } break }
+        if !out.is_empty() { out.push(' ') }
+        out.push_str(&plain);
+    }
+    out
+}
+
+/// Records as numbered lines for a prompt, keeping each record's own number.
+fn numbered(sources: &[(String, String, String)], shown: &[usize], chars: usize) -> String {
+    shown.iter().map(|&n| { let (title, date, text) = &sources[n - 1];
+        format!("[{n}] {} ({date}): {}\n", title.trim_start_matches("NEW "), text.chars().take(chars).collect::<String>()) }).collect()
+}
+
+/// The overview's "Still open" sentence, written fresh from the newest records whenever new ones arrive, for the same
+/// reason as `now_sentence`: shown the old one, the small model copies it even after the work moved on.
+fn next_sentence(now: &str, sources: &[(String, String, String)], readme: &str) -> Result<Sentence, String> {
+    let list = numbered(sources, &meaningful(sources, 10), 240);
+    let reply = post("/api/chat", &json!({
+        "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
+        "format": { "type": "object", "required": ["sentence", "records"], "properties": {
+            "sentence": { "type": "string", "maxLength": 300 }, "records": { "type": "array", "maxItems": 3, "items": { "type": "integer" } } } },
+        "options": { "temperature": 0, "num_predict": 240 },
+        "messages": [
+            { "role": "system", "content": "You write the last sentence of a project description: what is still open, so someone returning knows what to do next. Reply as JSON {\"sentence\": \"Still open: ...\", \"records\": [1]}. Start with \"Still open: \". The README, when given, is the most current source. Records come newest first. It names one test or decision still to be done about what the project does now, which a future run could settle with a result: whether a new rule or strategy holds up on more data, whether a change helps, which of two options to keep, or a problem a record notes but doesn't fix, in the form \"Still open: whether [the rule or result from the records] holds up on [more data or a live test]\". Anything a record already shows, builds, fixes or charts is done, not open. One specific item, at most 30 words, in the records' own words, and never Bridge, ThoughtWeb, Claude or Codex." },
+            { "role": "user", "content": format!("What the project does now: {now}{}\n\nRecords, newest first:\n{list}", readme_line(readme)) },
+        ],
+    }), 90)?;
+    let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
+    let found: Sentence = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    let text = found.sentence.trim();
+    // The form's placeholder left in, or nothing from this project's records in it: not a real item.
+    if !text.starts_with("Still open: ") || text.split_whitespace().count() < 5 || text.contains('[') || citations(text, &[], sources, &meaningful(sources, 10)).is_empty() { return Err("No usable sentence".into()) }
+    Ok(Sentence { sentence: text.to_string(), records: found.records })
+}
+
+/// The records a sentence cites: the ones that share its specific words. The small model often cites the first few
+/// records whatever the sentence says, so its picks count only when they match; otherwise the best matches are used,
+/// the newer first on a tie. At most three.
+fn citations(sentence: &str, picked: &[usize], sources: &[(String, String, String)], shown: &[usize]) -> Vec<usize> {
+    const COMMON: [&str; 24] = ["that", "this", "with", "from", "into", "their", "there", "which", "while", "using", "uses", "used", "built", "project", "still", "open", "current", "currently", "versus", "about", "where", "when", "them", "they"];
+    let words: std::collections::BTreeSet<String> = sentence.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '%' && c != '.')
+        .map(|w| w.trim_matches('.').to_string()).filter(|w| (w.len() >= 4 || w.chars().any(|c| c.is_ascii_digit())) && !COMMON.contains(&w.as_str())).collect();
+    // A number ("52%", "0.55") pins a record down far better than a word does.
+    let score = |r: usize| {
+        let (title, _, text) = &sources[r - 1];
+        let hay = format!("{} {}", title.to_lowercase(), text.chars().take(400).collect::<String>().to_lowercase());
+        words.iter().filter(|w| hay.contains(w.as_str())).map(|w| if w.chars().any(|c| c.is_ascii_digit()) { 3 } else { 1 }).sum::<usize>()
+    };
+    let mut ranked: Vec<(usize, usize)> = shown.iter().map(|&r| (score(r), r)).filter(|(s, _)| *s >= 2).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let best = ranked.first().map(|(s, _)| *s).unwrap_or(0);
+    // The model's own picks that match, then the closest records it missed: only those nearly as close as the best,
+    // since a long sentence shares a word or two with many records.
+    let mut seen: Vec<usize> = Vec::new();
+    for &r in picked { if shown.contains(&r) && !seen.contains(&r) && score(r) >= 2 { seen.push(r) } }
+    for (s, r) in ranked { if seen.len() < 3 && !seen.contains(&r) && s * 3 >= best * 2 { seen.push(r) } }
+    seen.sort();
+    seen.truncate(3);
+    seen
 }
 
 /// Drops "(record 17)" and "(records 3 and 5)" notes the model writes into a sentence.
@@ -329,62 +521,63 @@ fn drop_record_notes(text: &str) -> String {
     out
 }
 
-fn project_map(project: &str, existing: &[String], previous: &str, sources: &[(String, String, String)]) -> Result<ProjectMap, String> {
+fn project_map(project: &str, existing: &[String], previous: &str, sources: &[(String, String, String)], readme: &str) -> Result<ProjectMap, String> {
     // Kept short so the job takes a minute or so, not several: Ollama makes quick requests wait while it runs.
     // The description in use now: sentences the records haven't changed come back word for word, so it doesn't drift.
     // Only a description already written to the template is kept; an older free-form one is rewritten once.
     let keep = if !previous.trim_start().to_lowercase().starts_with(&format!("{} is ", project.to_lowercase())) { String::new() } else {
-        format!("\n\nThe current description is: \"{}\"\nKeep its first three sentences word for word unless a record shows one is no longer true. Write the last sentence (Still open) fresh from the newest records.",
+        format!("\n\nThe current description is: \"{}\"\nProjects change often, so check each sentence against the records, newest first: newer records win over older ones and over this description. Rewrite any sentence a newer record changes (a new strategy, rule, model, result or version is now current) so it describes the project as it is now, and drop what was replaced. Keep the wording of a sentence only while every part of it is still current. Write the last sentence (Still open) fresh from the newest records.",
             previous.split(['[', ']']).enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, t)| t).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", "."))
     };
-    let list: String = sources.iter().take(30).enumerate()
-        .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(200).collect::<String>())).collect();
+    let shown = meaningful(sources, 30);
+    let readme_note = if readme.is_empty() { String::new() } else { format!("\n\nThe project's README, kept up to date by the project's AIs, says what is current now: \"{readme}\"\nWhere the README and older records or the current description differ, follow the README.") };
+    let list: String = shown.iter().map(|&n| { let (title, date, text) = &sources[n - 1];
+        format!("[{n}] {title} ({date}): {}\n", text.chars().take(200).collect::<String>()) }).collect();
     // The description always has the same four sentences in the same order, so it reads the same way every time
     // and a refresh only changes what the records changed.
     const SLOTS: [&str; 4] = ["what", "does", "built", "next"];
+    // Lengths and list sizes are capped in the answer's format (Ollama enforces them), so the answer always fits in
+    // num_predict: an uncapped list of record numbers once ran a refresh out of room mid-answer (Dec 2026).
     let sentence = json!({ "type": "object", "required": ["sentence", "records"], "properties": {
-        "sentence": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } });
-    let reply = post("/api/chat", &json!({
+        "sentence": { "type": "string", "maxLength": 420 }, "records": RECORDS.clone() } });
+    let body = json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "required": ["overview", "components"], "properties": {
             "overview": { "type": "object", "required": SLOTS, "properties": {
                 "what": sentence, "does": sentence, "built": sentence, "next": sentence } },
-            "components": { "type": "array", "items": { "type": "object", "required": ["name", "summary", "records"], "properties": {
-                "name": { "type": "string" }, "summary": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } } } },
-        "options": { "temperature": 0, "num_predict": 1400, "num_ctx": 6144 },
+            "components": { "type": "array", "maxItems": 7, "items": { "type": "object", "required": ["name", "summary", "records"], "properties": {
+                "name": { "type": "string", "maxLength": 40 }, "summary": { "type": "string", "maxLength": 260 }, "records": RECORDS.clone() } } } } },
+        "options": { "temperature": 0, "num_predict": 2000, "num_ctx": 6144 },
         "messages": [
             { "role": "system", "content": "You map a software project from its saved history so someone returning after a week remembers it. Reply as JSON {\"components\": [{\"name\": \"...\", \"summary\": \"...\", \"records\": [1, 4]}], \"overview\": {\"what\": {\"sentence\": \"...\", \"records\": [2]}, \"does\": {...}, \"built\": {...}, \"next\": {...}}}. components: 3 to 6 parts the project is built from (never the project itself or its name), each named in 1 to 3 plain English words with spaces and a capital first letter (like \"Order intake\", \"Price rules\", \"Dashboard\"), with a one-sentence summary of how it works now, and the numbers of every record about it. overview: the project description, four sentences that follow this template. what: \"[Project] is a [kind of project, e.g. web app, CLI tool, trading system] built to [solve which problem] for [whom].\" does: \"It [main thing it does] and [second key thing], [how it works now: the current version or rule, with its latest measured result and numbers exactly as the record gives them, if there is one].\" Describe only what is current or kept, never what a record marks Replaced or Ruled out. built: \"It is built with [languages, frameworks, data sources and tools the records name], and its design centers on [the key technical approach].\" Name only tools the records mention, and never Bridge, ThoughtWeb, Claude or Codex (they are where the records were kept, not part of the project); if they name none, describe the approach alone. next: \"Still open: [what is being built, tested or decided next].\" It is never something a record marks Replaced or Ruled out. Where a sentence talks about a component, use that component's exact name. Each sentence lists the records it comes from. Say a change's direction exactly as the record does. Use only the records given." },
-            { "role": "user", "content": if existing.is_empty() { format!("Project: {project}{keep}\n\nRecords, newest first:\n{list}") } else {
+            { "role": "user", "content": if existing.is_empty() { format!("Project: {project}{keep}{readme_note}\n\nRecords, newest first:\n{list}") } else {
                 // Components stay put across refreshes: the reader learns them once, and their chats and hand moves hang on them.
-                format!("Project: {project}{keep}\n\nThe project's components already are: {}. Keep every one, with exactly these names, and file the records into them. Add a new component only if several records fit none of them, and at most one.\n\nRecords, newest first:\n{list}", existing.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "))
+                format!("Project: {project}{keep}{readme_note}\n\nThe project's components already are: {}. Keep every one, with exactly these names, and file the records into them. Add a new component only if several records fit none of them, and at most one.\n\nRecords, newest first:\n{list}", existing.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "))
             } },
         ],
-    }), 240)?;
+    });
+    let reply = post_complete(&body, 240)?;
     let content = reply["message"]["content"].as_str().ok_or("No reply from the local model")?;
-    #[derive(serde::Deserialize)]
-    struct Sentence { sentence: String, records: Vec<usize> }
     #[derive(serde::Deserialize)]
     struct Overview { what: Sentence, does: Sentence, built: Sentence, next: Sentence }
     #[derive(serde::Deserialize)]
     struct Raw { overview: Overview, components: Vec<MapComponent> }
-    let raw: Raw = serde_json::from_str(content).map_err(|e| if e.is_eof() { "The local AI's answer was cut off before it finished; the overview is unchanged. Try Refresh again.".to_string() } else { format!("The local AI's map wasn't readable ({e}); the overview is unchanged.") })?;
-    let n = sources.len().min(30);
+    let raw: Raw = serde_json::from_str(content).map_err(|e| if e.is_eof() { "The local AI ran out of room before finishing its answer, so the overview is unchanged.".to_string() } else { format!("The local AI's map wasn't readable ({e}); the overview is unchanged.") })?;
+    let n = shown.last().copied().unwrap_or(0);
     // Citations come from each sentence's records, so they never depend on the model writing [n] itself.
-    // New features: a focused second step, since the model keeps the description's sentences as they were. Only
-    // records marked NEW (arrived since the current description) that change the project count.
+    // Something new since the description was written: the "does" sentence is rewritten from the newest records, so a
+    // switch of strategy or version shows. Records marked NEW arrived since the current description.
     let mut raw = raw;
-    let news: Vec<String> = sources.iter().take(30).filter(|(title, _, _)| title.starts_with("NEW Version") || title.starts_with("NEW Chat"))
-        .map(|(title, _, text)| {
-            let what = title.trim_start_matches("NEW ").split_once(": ").map_or(title.as_str(), |(_, t)| t);
-            let text = ["Current. ", "Kept. ", "Replaced. ", "Ruled out. ", "Finding. "].iter().fold(text.as_str(), |t, p| t.trim_start_matches(p));
-            format!("- {what}: {}", text.chars().take(200).collect::<String>())
-        }).collect();
-    if !previous.trim().is_empty() && !news.is_empty() {
-        if let Ok(sentence) = add_features(&raw.overview.does.sentence, &news) { raw.overview.does.sentence = sentence }
+    // On every refresh, not only when new records came: shown its own earlier sentences, the model keeps them.
+    if !previous.trim().is_empty() {
+        // The sentence in the description now (citation chips stripped) is the bigger picture it carries forward.
+        let earlier = previous.split(['[', ']']).enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, t)| t).collect::<String>();
+        let earlier = earlier.split(". ").find(|t| t.trim_start().starts_with("It ") && !t.contains(" is built with ")).unwrap_or(&raw.overview.does.sentence).split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Ok(now) = now_sentence(&earlier, sources, readme) { raw.overview.does = now }
+        if let Ok(next) = next_sentence(&raw.overview.does.sentence, sources, readme) { raw.overview.next = next }
     }
     let overview = [&raw.overview.what, &raw.overview.does, &raw.overview.built, &raw.overview.next].into_iter().filter(|s| !s.sentence.trim().is_empty()).map(|s| {
-        let mut seen = Vec::new();
-        for &r in &s.records { if r >= 1 && r <= n && !seen.contains(&r) { seen.push(r) } }
+        let seen = citations(&s.sentence, &s.records, sources, &shown);
         let text = s.sentence.trim().trim_end_matches(|c: char| c == '.' || c.is_whitespace()).replace(|c: char| c == '[' || c == ']', "");
         // "(record 17)" written into the text: the citation chips already say which records it comes from.
         let text = drop_record_notes(&text).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -413,13 +606,13 @@ fn open_questions(project: &str, overview: &str, components: &[String], previous
         .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(200).collect::<String>())).collect();
     let earlier = if previous.is_empty() { "none".to_string() } else { previous.iter().map(|q| format!("- {q}")).collect::<Vec<_>>().join("\n") };
     let reviewed = reviewed.iter().take(12).map(|q| format!("- {}", q.chars().take(220).collect::<String>())).collect::<Vec<_>>().join("\n");
-    let reply = post("/api/chat", &json!({
+    let reply = post_complete(&json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "required": ["questions"], "properties": { "questions": { "type": "array", "minItems": 3, "maxItems": 6, "items": { "type": "object",
             "required": ["question", "component", "status", "answer", "records"], "properties": {
-                "question": { "type": "string" }, "component": { "type": "string" }, "status": { "type": "string", "enum": ["open", "answered"] },
-                "answer": { "type": "string" }, "records": { "type": "array", "items": { "type": "integer" } } } } } } },
-        "options": { "temperature": 0, "num_predict": 500, "num_ctx": 6144 },
+                "question": { "type": "string", "maxLength": 200 }, "component": { "type": "string", "maxLength": 40 }, "status": { "type": "string", "enum": ["open", "answered"] },
+                "answer": { "type": "string", "maxLength": 300 }, "records": RECORDS.clone() } } } } },
+        "options": { "temperature": 0, "num_predict": 900, "num_ctx": 6144 },
         "messages": [
             { "role": "system", "content": "You keep a short list of what is still open in a software project, so someone returning to it knows what to do next. Reply as JSON {\"questions\": [{\"question\": \"...\", \"component\": \"...\", \"status\": \"open\", \"answer\": \"\", \"records\": [2]}]}. First go through the earlier open questions: if a record answers one, keep its exact wording, set status answered, give the answer in one sentence and the record numbers; otherwise keep it open with its exact wording. Do not repeat or rephrase a question already reviewed. Then add new open questions, starting from what the overview says is still open, then results not yet checked, ideas not yet tested and problems noted in the records, so that 3 are open. An open question names one specific decision or test still to be done in this project, which a future run could settle with a result: whether a change helps, whether to keep or drop a rule, whether a number holds up on more data. Never ask how something works, what something is, or what its status is. Each question is one short, specific sentence ending in a question mark. component is the name of the component it is about, from the list, or empty. Use only the records given." },
             { "role": "user", "content": format!("Project: {project}\nOverview: {}\nComponents: {}\n\nEarlier open questions:\n{earlier}\n\nAlready reviewed:\n{reviewed}\n\nRecords, newest first:\n{list}", overview.chars().take(1500).collect::<String>(), components.join(", ")) },
@@ -451,11 +644,11 @@ const EXAMPLES: [&str; 2] = ["why did we drop the redis cache", "what made check
 fn try_asking(project: &str, sources: &[(String, String, String)]) -> Result<Vec<String>, String> {
     let list: String = sources.iter().take(24).enumerate()
         .map(|(i, (title, date, text))| format!("[{}] {} ({}): {}\n", i + 1, title, date, text.chars().take(180).collect::<String>())).collect();
-    let reply = post("/api/chat", &json!({
+    let reply = post_complete(&json!({
         "model": chat_model(), "think": false, "stream": false, "keep_alive": KEEP_ALIVE,
         "format": { "type": "object", "required": ["questions"], "properties": { "questions": { "type": "array", "minItems": 3, "maxItems": 5, "items": {
-            "type": "object", "required": ["question", "record"], "properties": { "question": { "type": "string" }, "record": { "type": "integer" } } } } } },
-        "options": { "temperature": 0, "num_predict": 300, "num_ctx": 4096 },
+            "type": "object", "required": ["question", "record"], "properties": { "question": { "type": "string", "maxLength": 90 }, "record": { "type": "integer" } } } } } },
+        "options": { "temperature": 0, "num_predict": 400, "num_ctx": 4096 },
         "messages": [
             { "role": "system", "content": "You suggest questions someone returning to a project could ask to remember what was already done. Reply as JSON {\"questions\": [{\"question\": \"...\", \"record\": 3}]}. Each question is about one specific thing in the records: what was tried for it, why it was dropped or kept, or what changed a result. It names that thing in the record's own words, is at most 9 words, starts with What, Why, How or Did, and ends with a question mark, phrased the way a person would ask it (in the style of \"Why did we drop the Redis cache?\" or \"What made checkout faster?\"). record is the number of the record that answers it. Use a different record for each question. Never ask what to do next." },
             { "role": "user", "content": format!("Project: {project}\n\nRecords, newest first:\n{list}") },
@@ -506,10 +699,13 @@ pub async fn local_open_questions(project: String, overview: String, components:
 }
 
 #[tauri::command]
-pub async fn local_project_map(project: String, existing: Option<Vec<String>>, previous: Option<String>, sources: Vec<Source>) -> Result<ProjectMap, String> {
+pub async fn local_project_map(project: String, existing: Option<Vec<String>>, previous: Option<String>, sources: Vec<Source>, workspace: Option<String>) -> Result<ProjectMap, String> {
     let existing = existing.unwrap_or_default();
     let previous = previous.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || project_map(&project, &existing, &previous, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let readme = workspace.as_deref().map(project_readme).unwrap_or_default();
+        project_map(&project, &existing, &previous, &sources.into_iter().map(|s| (s.title, s.date, s.text)).collect::<Vec<_>>(), &readme)
+    })
         .await.map_err(|e| e.to_string())?
 }
 
@@ -658,7 +854,7 @@ mod tests {
         let n = super::version_name("Study Planner", "Planner v3", "One full rest day a week and a 1-hour review the day before each exam.").unwrap();
         assert!(!n.to_lowercase().contains("v3"), "{n}");
         assert!(!super::affects_project("push it to gcloud and restart the streamer", "Deployed revision 42; the streamer restarted.", false).unwrap());
-        assert!(super::affects_project("Backtest the side rule on Sep-Nov", "39 trades, $0.44/trade vs v2.2 $0.37.", false).unwrap());
+        assert!(super::affects_project("Test the rest-day rule on last term's exams", "12 exams, average grade 84 vs 81 before.", false).unwrap());
         let srcs: Vec<(String, String, String)> = [
             ("Version: Weekly rest day", "Nov 28", "Current. One full rest day each week; schedule keeps 2 rest days."),
             ("Evidence: Exam review session", "Nov 27", "Kept. A 1-hour review the day before every exam. Grades check later."),
@@ -666,8 +862,8 @@ mod tests {
             ("Chat: Calendar import", "Nov 24", "Read exam dates from a .ics calendar file into the schedule."),
             ("Note: Sidebar redesign", "Nov 22", "Planner interface: moved week view into the sidebar, dark theme."),
         ].iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
-        let m = super::project_map("Study Planner", &[], "", &srcs).unwrap();
-        let kept = super::project_map("Study Planner", &["Rest days".into(), "Study hours cap".into(), "Calendar import".into(), "Interface".into()], &m.overview, &srcs).unwrap();
+        let m = super::project_map("Study Planner", &[], "", &srcs, "").unwrap();
+        let kept = super::project_map("Study Planner", &["Rest days".into(), "Study hours cap".into(), "Calendar import".into(), "Interface".into()], &m.overview, &srcs, "").unwrap();
         let names: Vec<&str> = kept.components.iter().map(|c| c.name.as_str()).collect();
         eprintln!("kept: {names:?}\nfirst: {}\nagain: {}", m.overview, kept.overview);
         assert!(["Rest days", "Study hours cap", "Calendar import"].iter().all(|n| names.contains(n)), "{names:?}");
@@ -686,8 +882,15 @@ mod tests {
 mod overview_template {
     /// The description keeps the four-sentence template, and a second refresh with one new record keeps it steady.
     #[test]
+    fn drops_who_confirmed_it() {
+        assert_eq!(super::without_attribution("It now uses weekly rest days, confirmed by Sam on Dec 6, 2026, with 15 weeks replayed"), "It now uses weekly rest days, with 15 weeks replayed");
+        assert_eq!(super::without_attribution("It keeps the review rule, approved by Sam"), "It keeps the review rule");
+        assert_eq!(super::without_attribution("The plan is weekly rest days, confirmed by Sam on December 6, 2026. Rest days"), "The plan is weekly rest days. Rest days");
+    }
+
+    #[test]
     fn drops_record_notes() {
-        assert_eq!(super::drop_record_notes("v2.2 peak (record 17) and OI (records 3 and 5) (2.5× ATR)").split_whitespace().collect::<Vec<_>>().join(" "), "v2.2 peak and OI (2.5× ATR)");
+        assert_eq!(super::drop_record_notes("v2 cache (record 17) and WebP (records 3 and 5) (0.6 MB)").split_whitespace().collect::<Vec<_>>().join(" "), "v2 cache and WebP (0.6 MB)");
     }
 
     #[test]
@@ -708,18 +911,18 @@ mod overview_template {
     #[ignore = "needs the local model"]
     fn local_overview_template() {
         let mut srcs: Vec<(String, String, String)> = [
-            ("Version: Steep rule v2", "Nov 20", "Current. Python scanner flags SPY option reversals when price moves 0.4% in 3 candles; uses Polygon minute bars."),
-            ("Evidence: OI levels test", "Nov 18", "Kept. Reversals near high open-interest strikes won 58% over 120 trades vs 49% elsewhere."),
-            ("Version: Tiered exits", "Nov 15", "Replaced. Took profit at 20% and 40%; replaced by a single 30% fade exit."),
-            ("Chat: Dashboard", "Nov 12", "Streamlit dashboard shows today's candidates and filled trades."),
+            ("Version: Steep trail rule v2", "Nov 20", "Current. Python script flags trail segments steeper than 12% from GPS tracks; uses OpenStreetMap elevation."),
+            ("Evidence: Elevation source test", "Nov 18", "Kept. OpenStreetMap elevation matched survey points within 3 m on 120 segments vs 9 m for GPS alone."),
+            ("Version: Two difficulty tiers", "Nov 15", "Replaced. Easy and hard tiers; replaced by a single steepness score."),
+            ("Chat: Dashboard", "Nov 12", "Streamlit dashboard shows this week's hikes and their steepest segments."),
         ].iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect();
-        let first = super::project_map("Bot", &[], "", &srcs).unwrap();
+        let first = super::project_map("Trail Log", &[], "", &srcs, "").unwrap();
         eprintln!("first: {}", first.overview);
-        srcs.insert(0, ("NEW Version: Telegram alerts".into(), "Nov 22".into(), "Current. Sends each new reversal candidate to a Telegram channel within a minute.".into()));
+        srcs.insert(0, ("NEW Version: Telegram alerts".into(), "Nov 22".into(), "Current. Sends each new steep segment to a Telegram channel within a minute.".into()));
         let names: Vec<String> = first.components.iter().map(|c| c.name.clone()).collect();
-        let again = super::project_map("Bot", &names, &first.overview, &srcs).unwrap();
+        let again = super::project_map("Trail Log", &names, &first.overview, &srcs, "").unwrap();
         eprintln!("again: {}", again.overview);
-        assert!(first.overview.starts_with("Bot is") && again.overview.starts_with("Bot is"), "{}", again.overview);
+        assert!(first.overview.starts_with("Trail Log is") && again.overview.starts_with("Trail Log is"), "{}", again.overview);
         assert!(again.overview.contains("Still open:") && !again.overview.contains("So far"), "{}", again.overview);
         assert!(again.overview.to_lowercase().contains("telegram"), "the new feature joins the description: {}", again.overview);
     }
@@ -734,7 +937,7 @@ mod name_cleanup {
             let words: Vec<&str> = name.splitn(3, ' ').collect();
             if words.len() == 3 && ["chose", "picked"].contains(&words[1]) { words[2].to_string() } else { name.to_string() }
         };
-        assert_eq!(clean("Morgan chose side OR peak for entries"), "side OR peak for entries");
-        assert_eq!(clean("Side rule on the trade side"), "Side rule on the trade side");
+        assert_eq!(clean("Sam chose weekly rest days for the plan"), "weekly rest days for the plan");
+        assert_eq!(clean("Rest rule on the plan side"), "Rest rule on the plan side");
     }
 }
